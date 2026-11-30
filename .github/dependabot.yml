@@ -10,11 +10,50 @@ updates:
     open-pull-requests-limit: 10
     commit-message:
       prefix: "chore(deps)"
+    groups:
+      nestjs:
+        patterns:
+          - "@nestjs/*"
+      prisma:
+        patterns:
+          - "prisma"
+          - "@prisma/*"
+      next-and-react:
+        patterns:
+          - "next"
+          - "@next/*"
+          - "react"
+          - "react-dom"
+          - "@types/react"
+          - "@types/react-dom"
+      vitest-and-testing:
+        patterns:
+          - "vitest"
+          - "@vitest/*"
+          - "@testing-library/*"
+          - "jsdom"
+          - "@cucumber/*"
+          - "@playwright/*"
+          - "supertest"
+          - "@types/supertest"
+      lint-and-types:
+        patterns:
+          - "eslint"
+          - "@eslint/*"
+          - "typescript-eslint"
+          - "globals"
+          - "@types/node"
+          - "@types/express"
+          - "@types/pg"
     ignore:
-      # Keep @types/node aligned with Node.js 24 LTS runtime and TypeScript on 5.x during Phase 1 (project_sheet.md §6.1).
+      # Keep @types/node aligned with Node.js 24 LTS runtime, TypeScript on 5.x, and Prisma on 7.x during Phase 1 (project_sheet.md §6.1).
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
       - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "prisma"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@prisma/*"
         update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "github-actions"
@@ -27,9 +66,15 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(ci)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
 
   - package-ecosystem: "docker"
-    directory: "/apps/api"
+    directories:
+      - "/apps/api"
+      - "/apps/web"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -38,21 +83,10 @@ updates:
     open-pull-requests-limit: 3
     commit-message:
       prefix: "chore(docker)"
-    ignore:
-      # Keep container base images on Node.js 24 LTS while receiving 24.x patch/digest updates.
-      - dependency-name: "node"
-        update-types: ["version-update:semver-major"]
-
-  - package-ecosystem: "docker"
-    directory: "/apps/web"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "07:00"
-      timezone: "Europe/Bratislava"
-    open-pull-requests-limit: 3
-    commit-message:
-      prefix: "chore(docker)"
+    groups:
+      node-base:
+        patterns:
+          - "node"
     ignore:
       # Keep container base images on Node.js 24 LTS while receiving 24.x patch/digest updates.
       - dependency-name: "node"
@@ -68,3 +102,7 @@ updates:
     open-pull-requests-limit: 3
     commit-message:
       prefix: "chore(docker)"
+    groups:
+      compose-images:
+        patterns:
+          - "*"

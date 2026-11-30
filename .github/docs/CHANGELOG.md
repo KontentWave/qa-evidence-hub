@@ -4,6 +4,17 @@ All notable changes to QA Evidence Hub are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-1.0 versions (`0.x.y`) reflect active Phase 1 development on synthetic data only; real client data remains unauthorized until `F03`–`F04` and the section 8 production audit verdict pass in `P1-13`.
 
+## [0.4.2] - 2026-11-30
+
+### Changed (Dependabot Grouping & Weekly Dependency/Image Bumps)
+
+- Grouped `.github/dependabot.yml` lockstep ecosystems (`nestjs`, `prisma`, `next-and-react`, `vitest-and-testing`, `lint-and-types`, `github-actions`, `node-base` across `directories: ["/apps/api", "/apps/web"]`, and `compose-images`) and added `version-update:semver-major` ignores for `prisma`/`@prisma/*` alongside `node`, `@types/node`, and `typescript`.
+- Applied consolidated weekly dependency and container digest updates superseding Dependabot PRs `#22`–`#35`: `@nestjs/{common,core,platform-express,testing}` `12.5.1` -> `12.6.3`, `@nestjs/swagger` `12.1.2` -> `12.1.3`, `@nestjs/cli` `12.0.13` -> `12.0.15`, `vitest` & `@vitest/coverage-v8` `5.1.1` -> `5.1.2`, `@types/react` `19.3.0` -> `19.3.3`, `@types/node` `24.19.2` -> `24.19.4`, `typescript-eslint` `8.73.0` -> `8.74.0`, `node:24.22.3-trixie-slim@sha256:4d00acb4bcc42c454c4eb801526f7ad7f772ea3bd4fd168c5cc2e384abcbb9d4`, `postgres:19-bookworm@sha256:f8b826440669ad283328d2ac8326682539eddd91867904ad5abf4ec19269d241`, and `nginx:1.31-alpine-slim@sha256:c293b28729906d97fa5302fce3bd79bd27a3ea9a5d9604e21c6ff0ebf14549fc` (`nginx/1.31.10`).
+
+### Security
+
+- Recorded owner-approved, `postgres`-only, target/package/version/CVE-pinned 30-day (`2026-11-28` -> `2026-12-28` and `2026-11-29` -> `2026-12-29`) container scan exceptions in `scripts/container-scan-exceptions.json` and `.github/docs/runbook.md` for `CVE-2026-124851` (`libzstd1`/`zstd 1.5.4+dfsg2-5`, `71252e9`) and `CVE-2026-85091` (`zlib1g 1:1.2.13.dfsg-1`) on unexposed `internal: true` `data_net` pending upstream Docker Hub `postgres:19-bookworm` rebuilds.
+
 ## [0.4.1] - 2026-11-27
 
 ### Fixed (`P1-04` `AC01` Review Hardening — PR `#18` Follow-Up)
