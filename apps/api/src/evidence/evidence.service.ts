@@ -1,0 +1,2360 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import type { IncomingMessage } from 'node:http';
+import type { Readable } from 'node:stream';
+import {
+  ConflictException,
+  HttpStatus,
+  Inject,
+  Injectable,
+  NotFoundException,
+  type OnModuleDestroy,
+  type OnModuleInit,
+  PayloadTooLargeException,
+} from '@nestjs/common';
+import {
+  type Evidence,
+  EvidenceKind,
+  EvidenceState,
+  ProjectStatus,
+  UploadAttemptState,
+  UploadOperationStatus,
+} from '@prisma/client';
+import type { AuthenticatedActor } from '../auth/auth.decorators';
+import {
+  EvidenceOperationException,
+  RequestValidationException,
+} from '../common/http-exception.filter';
+import {
+  assertAuthorizedDomainActor,
+  assertValidUuidField,
+  LONG_TEXT_MAX_LENGTH,
+  normalizeOptionalTextField,
+  normalizeRequiredTextField,
+  parseStrictIsoInstant,
+  SHORT_TEXT_MAX_LENGTH,
+} from '../common/validation.util';
+import { API_ENV, type ApiEnv } from '../config/env.validation';
+import { PrismaService } from '../prisma/prisma.service';
+import {
+  type DiscardEvidenceResponseDto,
+  EVIDENCE_LIST_DEFAULT_LIMIT,
+  EVIDENCE_LIST_MAX_LIMIT,
+  type EvidenceDto,
+  type EvidenceListResponseDto,
+} from './evidence.dto';
+import { EVIDENCE_STORAGE_PORT, type EvidenceStoragePort } from './evidence-storage.port';
+import { EvidenceValidator } from './evidence-validator';
+import {
+  MAX_MULTIPART_ENVELOPE_BYTES,
+  readSingleFileMultipartRequest,
+  TempUploadManager,
+} from './multipart-upload.reader';
+import {
+  StorageObjectNotFoundError,
+  StoragePreconditionFailedError,
+  StorageProviderRejectedError,
+  StorageUncertainWriteError,
+} from './r2-evidence-storage.adapter';
+import { verifyConfirmedEvidenceUrl } from './url-sanitizer';
+
+export interface ReconcileEvidenceOptions {
+  readonly operationId?: string;
+  readonly dryRun?: boolean;
+  readonly forceSettleOrphaned?: boolean;
+}
+
+export interface ReconcileEvidenceSummary {
+  readonly inspectedOperations: number;
+  readonly finalizedReady: readonly string[];
+  readonly completedDeletions: readonly string[];
+  readonly releasedDormantFailed: readonly string[];
+  readonly integrityConflicts: readonly string[];
+  readonly deferredUncertain: readonly string[];
+  readonly prunedPreReceiptCount: number;
+  readonly cleanedTempFilesCount: number;
+}
+
+export interface FaultInjectionHooks {
+  readonly onBeforeFinalizeReady?: (operationId: string) => Promise<void> | void;
+}
+
+export interface ListEvidenceOptions {
+  readonly sessionId?: string;
+  readonly cursor?: string;
+  readonly limit?: number;
+}
+
+export interface OpenedEvidenceContent {
+  readonly mimeType: string;
+  readonly byteSize: number;
+  readonly stream: Readable;
+}
+
+interface LocalInflightAttempt {
+  readonly operationId: string;
+  readonly abortController: AbortController;
+  readonly settledPromise: Promise<void>;
+}
+
+interface EvidenceCursorPayload {
+  readonly submittedAt: string;
+  readonly id: string;
+}
+
+interface EvidenceListQueryRow {
+  readonly id: string;
+  readonly operationId: string | null;
+  readonly projectId: string;
+  readonly sessionId: string | null;
+  readonly kind: EvidenceKind;
+  readonly state: EvidenceState;
+  readonly title: string;
+  readonly description: string | null;
+  readonly sourceLabel: string | null;
+  readonly tags: string[];
+  readonly capturedAt: Date | null;
+  readonly submittedAt: Date;
+  readonly sanitizedUrl: string | null;
+  readonly pageTitle: string | null;
+  readonly viewport: string | null;
+  readonly testedBrowser: string | null;
+  readonly mimeType: string | null;
+  readonly byteSize: number | null;
+  readonly sha256: string | null;
+  readonly pixelWidth: number | null;
+  readonly pixelHeight: number | null;
+  readonly submittedAtCursor: string;
+}
+
+const UPLOAD_ALLOWED_FIELDS = new Set([
+  'projectId',
+  'sessionId',
+  'title',
+  'description',
+  'sourceLabel',
+  'tags',
+  'capturedAt',
+  'sourceUrl',
+  'urlMode',
+  'confirmedSanitizedUrl',
+  'pageTitle',
+  'viewport',
+  'testedBrowser',
+]);
+
+const RETRY_ALLOWED_FIELDS = new Set<string>();
+const MAX_TAGS_COUNT = 20;
+const MAX_TAG_LENGTH = 100;
+const CANONICAL_UTC_MICROS_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+const CURSOR_BASE64URL_REGEX = /^[A-Za-z0-9_-]{1,256}$/;
+const UUID_CURSOR_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function minBigInt(a: bigint, b: bigint): bigint {
+  return a < b ? a : b;
+}
+
+function getSingleField(
+  fields: ReadonlyMap<string, readonly string[]>,
+  name: string,
+): string | undefined {
+  const values = fields.get(name);
+  if (!values || values.length === 0) {
+    return undefined;
+  }
+  if (values.length > 1) {
+    throw new RequestValidationException([
+      {
+        field: name,
+        issues: [`Property "${name}" must not be repeated.`],
+      },
+    ]);
+  }
+  return values[0];
+}
+
+function parseEvidenceTags(fields: ReadonlyMap<string, readonly string[]>): string[] {
+  const rawValues = fields.get('tags');
+  if (!rawValues || rawValues.length === 0) {
+    return [];
+  }
+
+  const rawTokens: string[] = [];
+  for (const entry of rawValues) {
+    const trimmed = entry.trim();
+    if (!trimmed) {
+      continue;
+    }
+    if (trimmed.startsWith('[')) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        throw new RequestValidationException([
+          { field: 'tags', issues: ['Property "tags" failed "isTagArray" validation.'] },
+        ]);
+      }
+      if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === 'string')) {
+        throw new RequestValidationException([
+          { field: 'tags', issues: ['Property "tags" failed "isTagArray" validation.'] },
+        ]);
+      }
+      rawTokens.push(...(parsed as string[]));
+    } else {
+      rawTokens.push(...trimmed.split(','));
+    }
+  }
+
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const token of rawTokens) {
+    const clean = token.trim();
+    if (!clean) {
+      continue;
+    }
+    if (clean.length > MAX_TAG_LENGTH) {
+      throw new RequestValidationException([
+        { field: 'tags', issues: ['Each tag must be 100 characters or fewer.'] },
+      ]);
+    }
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      deduped.push(clean);
+    }
+  }
+
+  if (deduped.length > MAX_TAGS_COUNT) {
+    throw new RequestValidationException([
+      { field: 'tags', issues: ['At most 20 tags may be attached to an evidence item.'] },
+    ]);
+  }
+
+  return deduped;
+}
+
+function encodeEvidenceCursor(payload: EvidenceCursorPayload): string {
+  return Buffer.from(`${payload.submittedAt}|${payload.id.toLowerCase()}`, 'utf8').toString(
+    'base64url',
+  );
+}
+
+function decodeEvidenceCursor(raw: string): EvidenceCursorPayload {
+  const trimmed = raw.trim();
+  if (!CURSOR_BASE64URL_REGEX.test(trimmed)) {
+    throw new RequestValidationException([
+      { field: 'cursor', issues: ['Property "cursor" failed "isEvidenceCursor" validation.'] },
+    ]);
+  }
+  const decoded = Buffer.from(trimmed, 'base64url').toString('utf8');
+  if (Buffer.from(decoded, 'utf8').toString('base64url') !== trimmed) {
+    throw new RequestValidationException([
+      { field: 'cursor', issues: ['Property "cursor" failed "isEvidenceCursor" validation.'] },
+    ]);
+  }
+  const parts = decoded.split('|');
+  if (parts.length !== 2) {
+    throw new RequestValidationException([
+      { field: 'cursor', issues: ['Property "cursor" failed "isEvidenceCursor" validation.'] },
+    ]);
+  }
+  const [submittedAt, id] = parts as [string, string];
+  if (
+    !CANONICAL_UTC_MICROS_REGEX.test(submittedAt) ||
+    parseStrictIsoInstant(submittedAt) === null ||
+    !UUID_CURSOR_REGEX.test(id)
+  ) {
+    throw new RequestValidationException([
+      { field: 'cursor', issues: ['Property "cursor" failed "isEvidenceCursor" validation.'] },
+    ]);
+  }
+  return { submittedAt, id: id.toLowerCase() };
+}
+
+function toEvidenceDto(row: Evidence, operationId: string | null): EvidenceDto {
+  const isReady = row.state === EvidenceState.Ready;
+  return {
+    id: row.id,
+    operationId: isReady ? null : operationId,
+    projectId: row.projectId,
+    sessionId: row.sessionId,
+    kind: row.kind,
+    state: row.state,
+    title: row.title ?? 'Deleted evidence',
+    description: row.description,
+    sourceLabel: row.sourceLabel,
+    tags: [...row.tags],
+    capturedAt: row.capturedAt ? row.capturedAt.toISOString() : null,
+    submittedAt: row.submittedAt.toISOString(),
+    sanitizedUrl: row.sanitizedUrl,
+    pageTitle: row.pageTitle,
+    viewport: row.viewport,
+    testedBrowser: row.testedBrowser,
+    mimeType: row.mimeType,
+    byteSize: row.byteSize,
+    sha256: row.sha256,
+    pixelWidth: row.pixelWidth,
+    pixelHeight: row.pixelHeight,
+    contentPath: isReady ? `/api/v1/evidence/${row.id}/content` : null,
+  };
+}
+
+@Injectable()
+export class EvidenceService implements OnModuleInit, OnModuleDestroy {
+  private faultHooks: FaultInjectionHooks | null = null;
+  private readonly localInflightAttempts = new Map<string, LocalInflightAttempt>();
+
+  constructor(
+    @Inject(PrismaService) private readonly prismaService: PrismaService,
+    @Inject(EVIDENCE_STORAGE_PORT) private readonly storage: EvidenceStoragePort,
+    @Inject(EvidenceValidator) private readonly validator: EvidenceValidator,
+    @Inject(TempUploadManager) private readonly tempManager: TempUploadManager,
+    @Inject(API_ENV) private readonly env: ApiEnv,
+  ) {}
+
+  public async onModuleInit(): Promise<void> {
+    await this.tempManager.cleanupOrphanedFiles();
+    await this.prismaService.client.$executeRaw`
+      DELETE FROM "evidence_upload_operations"
+      WHERE "status" = 'PreReceipt'
+        AND "lease_expires_at" <= CURRENT_TIMESTAMP
+    `.catch(() => undefined);
+  }
+
+  public onModuleDestroy(): void {
+    const maybeDestroyable = this.storage as { destroy?: () => void };
+    if (typeof maybeDestroyable.destroy === 'function') {
+      maybeDestroyable.destroy();
+    }
+  }
+
+  public setFaultHooksForTest(hooks: FaultInjectionHooks | null): void {
+    this.faultHooks = hooks;
+  }
+
+  private startLeaseHeartbeat(
+    operationId: string,
+    generation: number,
+  ): { stop: () => Promise<void> } {
+    let stopped = false;
+    let inflightTick: Promise<unknown> | null = null;
+    const leaseMs = this.env.evidenceLeaseDurationMs;
+
+    const timer = setInterval(() => {
+      if (stopped || inflightTick) {
+        return;
+      }
+      inflightTick = this.prismaService.client.$executeRaw`
+        UPDATE "evidence_upload_operations"
+        SET
+          "lease_expires_at" = CURRENT_TIMESTAMP + (${leaseMs} * interval '1 millisecond'),
+          "updated_at" = CURRENT_TIMESTAMP
+        WHERE "id" = ${operationId}::uuid
+          AND "current_generation" = ${generation}
+          AND "canceled_at" IS NULL
+          AND "lease_expires_at" > CURRENT_TIMESTAMP
+      `
+        .catch(() => undefined)
+        .finally(() => {
+          inflightTick = null;
+        });
+    }, this.env.evidenceLeaseHeartbeatMs);
+    timer.unref();
+
+    return {
+      stop: async () => {
+        stopped = true;
+        clearInterval(timer);
+        if (inflightTick) {
+          await inflightTick;
+        }
+      },
+    };
+  }
+
+  private parseContentLengthHeader(req: IncomingMessage): number | null {
+    const rawHeader = req.headers['content-length'];
+    if (rawHeader === undefined) {
+      return null;
+    }
+    const raw = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+    if (!raw || !/^\d+$/.test(raw.trim())) {
+      return null;
+    }
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (!Number.isSafeInteger(parsed) || parsed < 0) {
+      return null;
+    }
+    if (parsed > this.env.evidenceMaxBytes + MAX_MULTIPART_ENVELOPE_BYTES) {
+      req.resume();
+      throw new PayloadTooLargeException();
+    }
+    return parsed;
+  }
+
+  private async acquirePreReceiptOperation(
+    ownerId: string,
+    contentLength: number | null,
+  ): Promise<{ operationId: string; storageKey: string; initialReservedBytes: number }> {
+    const operationId = crypto.randomUUID();
+    const storageKey = `evidence/${operationId}`;
+    const leaseMs = this.env.evidenceLeaseDurationMs;
+    const quotaLimit = BigInt(this.env.evidenceQuotaBytes);
+    const maxFileBytes = this.env.evidenceMaxBytes;
+
+    const initialReservedBytes = await this.prismaService.client.$transaction(async (tx) => {
+      const ownerRows = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "owners" WHERE "id" = ${ownerId}::uuid FOR UPDATE
+      `;
+      if (!ownerRows[0]) {
+        throw new NotFoundException();
+      }
+
+      await tx.$executeRaw`
+        DELETE FROM "evidence_upload_operations"
+        WHERE "owner_id" = ${ownerId}::uuid
+          AND "status" = 'PreReceipt'
+          AND "lease_expires_at" <= CURRENT_TIMESTAMP
+      `;
+
+      const activeRows = await tx.$queryRaw<Array<{ cnt: number }>>`
+        SELECT COUNT(*)::int AS "cnt"
+        FROM "evidence_upload_operations"
+        WHERE "owner_id" = ${ownerId}::uuid
+          AND "lease_expires_at" > CURRENT_TIMESTAMP
+      `;
+      const activeCount = activeRows[0]?.cnt ?? 0;
+      if (activeCount >= this.env.evidenceMaxActiveUploadsPerOwner) {
+        throw new EvidenceOperationException({
+          status: HttpStatus.CONFLICT,
+          code: 'UPLOAD_ALREADY_ACTIVE',
+          message: 'Another upload operation is currently active for this owner.',
+        });
+      }
+
+      const usageRows = await tx.$queryRaw<Array<{ used: bigint; reserved: bigint }>>`
+        SELECT
+          (
+            SELECT COALESCE(SUM("byte_size"), 0)::bigint
+            FROM "evidence"
+            WHERE "created_by" = ${ownerId}::uuid AND "state" = 'Ready'
+          ) AS "used",
+          (
+            SELECT COALESCE(SUM("reserved_bytes"), 0)::bigint
+            FROM "evidence_upload_operations"
+            WHERE "owner_id" = ${ownerId}::uuid AND "reserved_bytes" > 0
+          ) AS "reserved"
+      `;
+      const usedBytes = BigInt(usageRows[0]?.used ?? 0n);
+      const reservedBytes = BigInt(usageRows[0]?.reserved ?? 0n);
+      const available = quotaLimit - (usedBytes + reservedBytes);
+
+      const minPossibleFileBytes =
+        contentLength !== null
+          ? BigInt(Math.max(1, contentLength - MAX_MULTIPART_ENVELOPE_BYTES))
+          : 1n;
+
+      if (available <= 0n || minPossibleFileBytes > available) {
+        throw new EvidenceOperationException({
+          status: HttpStatus.CONFLICT,
+          code: 'QUOTA_EXCEEDED',
+          message: 'Owner storage quota is insufficient for this upload.',
+        });
+      }
+
+      const requestedCeiling = BigInt(
+        Math.max(1, Math.min(contentLength ?? maxFileBytes, maxFileBytes)),
+      );
+      const reserved = Number(minBigInt(available, requestedCeiling));
+
+      await tx.$executeRaw`
+        INSERT INTO "evidence_upload_operations" (
+          "id",
+          "owner_id",
+          "storage_key",
+          "status",
+          "reserved_bytes",
+          "current_generation",
+          "lease_expires_at",
+          "created_at",
+          "updated_at"
+        ) VALUES (
+          ${operationId}::uuid,
+          ${ownerId}::uuid,
+          ${storageKey},
+          'PreReceipt'::"upload_operation_status",
+          ${BigInt(reserved)},
+          1,
+          CURRENT_TIMESTAMP + (${leaseMs} * interval '1 millisecond'),
+          CURRENT_TIMESTAMP,
+          CURRENT_TIMESTAMP
+        )
+      `;
+
+      return reserved;
+    });
+
+    return { operationId, storageKey, initialReservedBytes };
+  }
+
+  private async releasePreReceiptOperation(operationId: string): Promise<void> {
+    await this.prismaService.client.$executeRaw`
+      DELETE FROM "evidence_upload_operations"
+      WHERE "id" = ${operationId}::uuid
+        AND "status" = 'PreReceipt'
+    `.catch(() => undefined);
+  }
+
+  public async uploadScreenshotFromRequest(
+    actor: AuthenticatedActor | undefined,
+    req: IncomingMessage,
+  ): Promise<EvidenceDto> {
+    assertAuthorizedDomainActor(actor);
+
+    const contentLength = this.parseContentLengthHeader(req);
+    const { operationId, storageKey, initialReservedBytes } =
+      await this.acquirePreReceiptOperation(actor.ownerId, contentLength);
+
+    const heartbeat = this.startLeaseHeartbeat(operationId, 1);
+    let boundPending = false;
+
+    try {
+      const received = await readSingleFileMultipartRequest(req, this.tempManager, {
+        allowedFields: UPLOAD_ALLOWED_FIELDS,
+        maxFileBytes: this.env.evidenceMaxBytes,
+        maxReservedBytes: initialReservedBytes,
+      });
+
+      try {
+        const rawProjectId = getSingleField(received.fields, 'projectId') ?? '';
+        const projectId = assertValidUuidField('projectId', rawProjectId);
+
+        const rawSessionId = getSingleField(received.fields, 'sessionId');
+        const sessionId =
+          rawSessionId && rawSessionId.trim().length > 0
+            ? assertValidUuidField('sessionId', rawSessionId)
+            : null;
+
+        const title = normalizeRequiredTextField(
+          'title',
+          getSingleField(received.fields, 'title') ?? '',
+          SHORT_TEXT_MAX_LENGTH,
+        );
+        const description = normalizeOptionalTextField(
+          'description',
+          getSingleField(received.fields, 'description'),
+          LONG_TEXT_MAX_LENGTH,
+        );
+        const sourceLabel = normalizeOptionalTextField(
+          'sourceLabel',
+          getSingleField(received.fields, 'sourceLabel'),
+          SHORT_TEXT_MAX_LENGTH,
+        );
+        const tags = parseEvidenceTags(received.fields);
+
+        const rawCapturedAt = getSingleField(received.fields, 'capturedAt');
+        let capturedAt: Date | null = null;
+        if (rawCapturedAt && rawCapturedAt.trim().length > 0) {
+          const parsedInstant = parseStrictIsoInstant(rawCapturedAt);
+          if (!parsedInstant) {
+            throw new RequestValidationException([
+              {
+                field: 'capturedAt',
+                issues: ['Property "capturedAt" failed "isStrictIsoTimestamp" validation.'],
+              },
+            ]);
+          }
+          capturedAt = parsedInstant.date;
+        }
+
+        const sanitizedUrl = verifyConfirmedEvidenceUrl({
+          sourceUrl: getSingleField(received.fields, 'sourceUrl'),
+          urlMode: getSingleField(received.fields, 'urlMode'),
+          confirmedSanitizedUrl: getSingleField(received.fields, 'confirmedSanitizedUrl'),
+        });
+
+        const pageTitle = normalizeOptionalTextField(
+          'pageTitle',
+          getSingleField(received.fields, 'pageTitle'),
+          SHORT_TEXT_MAX_LENGTH,
+        );
+        const viewport = normalizeOptionalTextField(
+          'viewport',
+          getSingleField(received.fields, 'viewport'),
+          SHORT_TEXT_MAX_LENGTH,
+        );
+        const testedBrowser = normalizeOptionalTextField(
+          'testedBrowser',
+          getSingleField(received.fields, 'testedBrowser'),
+          SHORT_TEXT_MAX_LENGTH,
+        );
+
+        const validatedFile = await this.validator.validateScreenshotFile(received.tempFilePath);
+        const evidenceId = crypto.randomUUID();
+        const attemptId = crypto.randomUUID();
+        const leaseMs = this.env.evidenceLeaseDurationMs;
+        const settleMs = this.env.evidenceUncertainWriteSettleMs;
+
+        await this.prismaService.client.$transaction(async (tx) => {
+          const projectRows = await tx.$queryRaw<Array<{ id: string; status: string }>>`
+            SELECT "id", "status"::text AS "status"
+            FROM "projects"
+            WHERE "id" = ${projectId}::uuid
+            FOR SHARE
+          `;
+          const parentProject = projectRows[0];
+          if (!parentProject) {
+            throw new NotFoundException();
+          }
+          if (parentProject.status !== ProjectStatus.Active) {
+            throw new ConflictException();
+          }
+
+          if (sessionId !== null) {
+            const sessionRows = await tx.$queryRaw<Array<{ id: string }>>`
+              SELECT "id"
+              FROM "test_sessions"
+              WHERE "project_id" = ${projectId}::uuid
+                AND "id" = ${sessionId}::uuid
+            `;
+            if (!sessionRows[0]) {
+              throw new NotFoundException();
+            }
+          }
+
+          const opRows = await tx.$queryRaw<
+            Array<{ status: string; canceled_at: Date | null; lease_live: boolean }>
+          >`
+            SELECT
+              "status"::text AS "status",
+              "canceled_at",
+              ("lease_expires_at" IS NOT NULL AND "lease_expires_at" > CURRENT_TIMESTAMP) AS "lease_live"
+            FROM "evidence_upload_operations"
+            WHERE "id" = ${operationId}::uuid
+              AND "current_generation" = 1
+            FOR UPDATE
+          `;
+          const lockedOp = opRows[0];
+          if (
+            !lockedOp ||
+            lockedOp.status !== UploadOperationStatus.PreReceipt ||
+            lockedOp.canceled_at !== null ||
+            !lockedOp.lease_live
+          ) {
+            throw new EvidenceOperationException({
+              status: HttpStatus.CONFLICT,
+              code: 'UPLOAD_LEASE_EXPIRED',
+              message: 'Upload lease expired before storage began. Submit again.',
+            });
+          }
+
+          await tx.evidence.create({
+            data: {
+              id: evidenceId,
+              projectId,
+              sessionId,
+              kind: EvidenceKind.Screenshot,
+              state: EvidenceState.Pending,
+              title,
+              description,
+              sourceLabel,
+              tags,
+              capturedAt,
+              sanitizedUrl,
+              pageTitle,
+              viewport,
+              testedBrowser,
+              storageKey,
+              originalFilename: received.originalFilename,
+              mimeType: validatedFile.mimeType,
+              byteSize: validatedFile.byteSize,
+              sha256: validatedFile.sha256,
+              pixelWidth: validatedFile.pixelWidth,
+              pixelHeight: validatedFile.pixelHeight,
+              createdBy: actor.ownerId,
+            },
+          });
+
+          await tx.$executeRaw`
+            UPDATE "evidence_upload_operations"
+            SET
+              "evidence_id" = ${evidenceId}::uuid,
+              "project_id" = ${projectId}::uuid,
+              "status" = 'Pending'::"upload_operation_status",
+              "reserved_bytes" = ${BigInt(validatedFile.byteSize)},
+              "validated_mime_type" = ${validatedFile.mimeType},
+              "validated_byte_size" = ${validatedFile.byteSize},
+              "validated_sha256" = ${validatedFile.sha256},
+              "lease_expires_at" = CURRENT_TIMESTAMP + (${leaseMs} * interval '1 millisecond'),
+              "updated_at" = CURRENT_TIMESTAMP
+            WHERE "id" = ${operationId}::uuid
+          `;
+
+          await tx.$executeRaw`
+            INSERT INTO "evidence_upload_attempts" (
+              "id",
+              "operation_id",
+              "generation",
+              "state",
+              "started_at",
+              "settle_after"
+            ) VALUES (
+              ${attemptId}::uuid,
+              ${operationId}::uuid,
+              1,
+              'InFlight'::"upload_attempt_state",
+              CURRENT_TIMESTAMP,
+              CURRENT_TIMESTAMP + (${settleMs} * interval '1 millisecond')
+            )
+          `;
+        });
+
+        boundPending = true;
+
+        return await this.executeProviderWriteAndFinalize({
+          operationId,
+          evidenceId,
+          attemptId,
+          generation: 1,
+          storageKey,
+          tempFilePath: received.tempFilePath,
+          expectedMimeType: validatedFile.mimeType,
+          expectedByteSize: validatedFile.byteSize,
+          expectedSha256: validatedFile.sha256,
+          heartbeat,
+        });
+      } finally {
+        await received.cleanup();
+      }
+    } finally {
+      await heartbeat.stop();
+      if (!boundPending) {
+        await this.releasePreReceiptOperation(operationId);
+      }
+    }
+  }
+
+  public async retryUploadFromRequest(
+    actor: AuthenticatedActor | undefined,
+    rawOperationId: string,
+    req: IncomingMessage,
+  ): Promise<EvidenceDto> {
+    assertAuthorizedDomainActor(actor);
+    const operationId = assertValidUuidField('operationId', rawOperationId);
+    void this.parseContentLengthHeader(req);
+
+    const existingOp = await this.prismaService.client.evidenceUploadOperation.findUnique({
+      where: { id: operationId },
+      include: { evidence: true },
+    });
+
+    if (!existingOp || existingOp.ownerId !== actor.ownerId || !existingOp.evidence) {
+      req.resume();
+      throw new NotFoundException();
+    }
+
+    if (
+      existingOp.canceledAt !== null ||
+      existingOp.status === UploadOperationStatus.DeletionPending ||
+      existingOp.status === UploadOperationStatus.Deleted ||
+      existingOp.status === UploadOperationStatus.PreReceipt
+    ) {
+      req.resume();
+      throw new EvidenceOperationException({
+        status: HttpStatus.CONFLICT,
+        code: 'OPERATION_NOT_RETRYABLE',
+        message: 'Canceled or deleted upload operations cannot be retried.',
+        operationId,
+        evidenceId: existingOp.evidence.id,
+      });
+    }
+
+    // If already Completed/Ready, still validate retried bytes so changed bytes always reject with 409!
+    if (
+      existingOp.status === UploadOperationStatus.Completed &&
+      existingOp.evidence.state === EvidenceState.Ready
+    ) {
+      const receivedCompleted = await readSingleFileMultipartRequest(req, this.tempManager, {
+        allowedFields: RETRY_ALLOWED_FIELDS,
+        maxFileBytes: this.env.evidenceMaxBytes,
+        maxReservedBytes: this.env.evidenceMaxBytes,
+      });
+      try {
+        const validated = await this.validator.validateScreenshotFile(
+          receivedCompleted.tempFilePath,
+        );
+        if (
+          validated.sha256 !== existingOp.validatedSha256 ||
+          validated.byteSize !== existingOp.validatedByteSize ||
+          validated.mimeType !== existingOp.validatedMimeType
+        ) {
+          throw new EvidenceOperationException({
+            status: HttpStatus.CONFLICT,
+            code: 'CONTENT_IDENTITY_MISMATCH',
+            message: 'Retried file does not match the original upload operation.',
+            operationId,
+            evidenceId: existingOp.evidence.id,
+          });
+        }
+        return toEvidenceDto(existingOp.evidence, null);
+      } finally {
+        await receivedCompleted.cleanup();
+      }
+    }
+
+    const expectedSha256 = existingOp.validatedSha256!;
+    const expectedByteSize = existingOp.validatedByteSize!;
+    const expectedMimeType = existingOp.validatedMimeType!;
+    const evidenceId = existingOp.evidence.id;
+    const storageKey = existingOp.storageKey;
+    const leaseMs = this.env.evidenceLeaseDurationMs;
+    const settleMs = this.env.evidenceUncertainWriteSettleMs;
+    const quotaLimit = BigInt(this.env.evidenceQuotaBytes);
+
+    const { generation, attemptId, reacquiredReservation } =
+      await this.prismaService.client.$transaction(async (tx) => {
+        await tx.$queryRaw`
+          SELECT "id" FROM "owners" WHERE "id" = ${actor.ownerId}::uuid FOR UPDATE
+        `;
+
+        await tx.$executeRaw`
+          DELETE FROM "evidence_upload_operations"
+          WHERE "owner_id" = ${actor.ownerId}::uuid
+            AND "status" = 'PreReceipt'
+            AND "lease_expires_at" <= CURRENT_TIMESTAMP
+        `;
+
+        const projectRows = await tx.$queryRaw<Array<{ status: string }>>`
+          SELECT "status"::text AS "status"
+          FROM "projects"
+          WHERE "id" = ${existingOp.projectId}::uuid
+          FOR SHARE
+        `;
+        if (!projectRows[0]) {
+          req.resume();
+          throw new NotFoundException();
+        }
+        if (projectRows[0].status !== ProjectStatus.Active) {
+          req.resume();
+          throw new ConflictException();
+        }
+
+        const lockedOps = await tx.$queryRaw<
+          Array<{
+            status: string;
+            reserved_bytes: bigint;
+            current_generation: number;
+            canceled_at: Date | null;
+            lease_live: boolean;
+          }>
+        >`
+          SELECT
+            "status"::text AS "status",
+            "reserved_bytes",
+            "current_generation",
+            "canceled_at",
+            ("lease_expires_at" IS NOT NULL AND "lease_expires_at" > CURRENT_TIMESTAMP) AS "lease_live"
+          FROM "evidence_upload_operations"
+          WHERE "id" = ${operationId}::uuid
+          FOR UPDATE
+        `;
+        const opRow = lockedOps[0];
+        if (!opRow || opRow.canceled_at !== null) {
+          req.resume();
+          throw new ConflictException();
+        }
+
+        const activeRows = await tx.$queryRaw<Array<{ cnt: number }>>`
+          SELECT COUNT(*)::int AS "cnt"
+          FROM "evidence_upload_operations"
+          WHERE "owner_id" = ${actor.ownerId}::uuid
+            AND "lease_expires_at" > CURRENT_TIMESTAMP
+        `;
+        if ((activeRows[0]?.cnt ?? 0) >= this.env.evidenceMaxActiveUploadsPerOwner) {
+          req.resume();
+          throw new EvidenceOperationException({
+            status: HttpStatus.CONFLICT,
+            code: 'UPLOAD_ALREADY_ACTIVE',
+            message: 'Another upload operation is currently active for this owner.',
+            operationId,
+            evidenceId,
+          });
+        }
+
+        const priorReserved = BigInt(opRow.reserved_bytes ?? 0n);
+        let didReacquire = false;
+        if (priorReserved < BigInt(expectedByteSize)) {
+          const needed = BigInt(expectedByteSize) - priorReserved;
+          const usageRows = await tx.$queryRaw<Array<{ used: bigint; reserved: bigint }>>`
+            SELECT
+              (
+                SELECT COALESCE(SUM("byte_size"), 0)::bigint
+                FROM "evidence"
+                WHERE "created_by" = ${actor.ownerId}::uuid AND "state" = 'Ready'
+              ) AS "used",
+              (
+                SELECT COALESCE(SUM("reserved_bytes"), 0)::bigint
+                FROM "evidence_upload_operations"
+                WHERE "owner_id" = ${actor.ownerId}::uuid AND "reserved_bytes" > 0
+              ) AS "reserved"
+          `;
+          const used = BigInt(usageRows[0]?.used ?? 0n);
+          const reserved = BigInt(usageRows[0]?.reserved ?? 0n);
+          if (used + reserved + needed > quotaLimit) {
+            req.resume();
+            throw new EvidenceOperationException({
+              status: HttpStatus.CONFLICT,
+              code: 'QUOTA_EXCEEDED',
+              message: 'Owner storage quota is insufficient to retry this upload.',
+              operationId,
+              evidenceId,
+            });
+          }
+          didReacquire = true;
+        }
+
+        const nextGen = opRow.current_generation + 1;
+        const newAttemptId = crypto.randomUUID();
+
+        await tx.$executeRaw`
+          UPDATE "evidence_upload_operations"
+          SET
+            "status" = 'Pending'::"upload_operation_status",
+            "reserved_bytes" = ${BigInt(expectedByteSize)},
+            "current_generation" = ${nextGen},
+            "lease_expires_at" = CURRENT_TIMESTAMP + (${leaseMs} * interval '1 millisecond'),
+            "updated_at" = CURRENT_TIMESTAMP
+          WHERE "id" = ${operationId}::uuid
+        `;
+
+        await tx.$executeRaw`
+          UPDATE "evidence"
+          SET "state" = 'Pending'::"evidence_state", "updated_at" = CURRENT_TIMESTAMP
+          WHERE "id" = ${evidenceId}::uuid
+            AND "state" IN ('Pending', 'Failed')
+        `;
+
+        await tx.$executeRaw`
+          INSERT INTO "evidence_upload_attempts" (
+            "id",
+            "operation_id",
+            "generation",
+            "state",
+            "started_at",
+            "settle_after"
+          ) VALUES (
+            ${newAttemptId}::uuid,
+            ${operationId}::uuid,
+            ${nextGen},
+            'InFlight'::"upload_attempt_state",
+            CURRENT_TIMESTAMP,
+            CURRENT_TIMESTAMP + (${settleMs} * interval '1 millisecond')
+          )
+        `;
+
+        return {
+          generation: nextGen,
+          attemptId: newAttemptId,
+          reacquiredReservation: didReacquire,
+        };
+      });
+
+    const heartbeat = this.startLeaseHeartbeat(operationId, generation);
+    try {
+      let received: Awaited<ReturnType<typeof readSingleFileMultipartRequest>>;
+      try {
+        received = await readSingleFileMultipartRequest(req, this.tempManager, {
+          allowedFields: RETRY_ALLOWED_FIELDS,
+          maxFileBytes: this.env.evidenceMaxBytes,
+          maxReservedBytes: this.env.evidenceMaxBytes,
+        });
+      } catch (err: unknown) {
+        await this.markPreWriteRetryRejected(
+          operationId,
+          evidenceId,
+          attemptId,
+          reacquiredReservation,
+          'RECEIPT_FAILED',
+        );
+        throw err;
+      }
+
+      try {
+        let validated: Awaited<ReturnType<EvidenceValidator['validateScreenshotFile']>>;
+        try {
+          validated = await this.validator.validateScreenshotFile(received.tempFilePath);
+        } catch (err: unknown) {
+          await this.markPreWriteRetryRejected(
+            operationId,
+            evidenceId,
+            attemptId,
+            reacquiredReservation,
+            'VALIDATION_FAILED',
+          );
+          throw err;
+        }
+
+        if (
+          validated.sha256 !== expectedSha256 ||
+          validated.byteSize !== expectedByteSize ||
+          validated.mimeType !== expectedMimeType
+        ) {
+          await this.markPreWriteRetryRejected(
+            operationId,
+            evidenceId,
+            attemptId,
+            reacquiredReservation,
+            'IDENTITY_MISMATCH',
+          );
+          throw new EvidenceOperationException({
+            status: HttpStatus.CONFLICT,
+            code: 'CONTENT_IDENTITY_MISMATCH',
+            message: 'Retried file does not match the original upload operation.',
+            operationId,
+            evidenceId,
+          });
+        }
+
+        return await this.executeProviderWriteAndFinalize({
+          operationId,
+          evidenceId,
+          attemptId,
+          generation,
+          storageKey,
+          tempFilePath: received.tempFilePath,
+          expectedMimeType,
+          expectedByteSize,
+          expectedSha256,
+          heartbeat,
+        });
+      } finally {
+        await received.cleanup();
+      }
+    } finally {
+      await heartbeat.stop();
+    }
+  }
+
+  private async markPreWriteRetryRejected(
+    operationId: string,
+    evidenceId: string,
+    attemptId: string,
+    releaseIfNoOtherUnresolved: boolean,
+    failureCode: string,
+  ): Promise<void> {
+    await this.prismaService.client.$transaction(async (tx) => {
+      await tx.$executeRaw`
+        UPDATE "evidence_upload_attempts"
+        SET
+          "state" = 'RejectedNoCommit'::"upload_attempt_state",
+          "settled_at" = CURRENT_TIMESTAMP,
+          "failure_code" = ${failureCode}
+        WHERE "id" = ${attemptId}::uuid
+      `;
+
+      const otherUnresolved = await tx.$queryRaw<Array<{ cnt: number }>>`
+        SELECT COUNT(*)::int AS "cnt"
+        FROM "evidence_upload_attempts"
+        WHERE "operation_id" = ${operationId}::uuid
+          AND "state" IN ('Committed', 'Uncertain', 'InFlight')
+      `;
+      const shouldReleaseQuota =
+        releaseIfNoOtherUnresolved && (otherUnresolved[0]?.cnt ?? 0) === 0;
+
+      if (shouldReleaseQuota) {
+        await tx.$executeRaw`
+          UPDATE "evidence_upload_operations"
+          SET
+            "status" = 'Failed'::"upload_operation_status",
+            "lease_expires_at" = NULL,
+            "reserved_bytes" = 0,
+            "updated_at" = CURRENT_TIMESTAMP
+          WHERE "id" = ${operationId}::uuid
+            AND "canceled_at" IS NULL
+            AND "status" <> 'Completed'
+        `;
+      } else {
+        await tx.$executeRaw`
+          UPDATE "evidence_upload_operations"
+          SET
+            "status" = 'Failed'::"upload_operation_status",
+            "lease_expires_at" = NULL,
+            "updated_at" = CURRENT_TIMESTAMP
+          WHERE "id" = ${operationId}::uuid
+            AND "canceled_at" IS NULL
+            AND "status" <> 'Completed'
+        `;
+      }
+
+      await tx.$executeRaw`
+        UPDATE "evidence"
+        SET "state" = 'Failed'::"evidence_state", "updated_at" = CURRENT_TIMESTAMP
+        WHERE "id" = ${evidenceId}::uuid
+          AND "state" = 'Pending'
+      `;
+    });
+  }
+
+  private async executeProviderWriteAndFinalize(params: {
+    readonly operationId: string;
+    readonly evidenceId: string;
+    readonly attemptId: string;
+    readonly generation: number;
+    readonly storageKey: string;
+    readonly tempFilePath: string;
+    readonly expectedMimeType: string;
+    readonly expectedByteSize: number;
+    readonly expectedSha256: string;
+    readonly heartbeat: { stop: () => Promise<void> };
+  }): Promise<EvidenceDto> {
+    const abortController = new AbortController();
+    let resolveInflight!: () => void;
+    const settledPromise = new Promise<void>((resolve) => {
+      resolveInflight = resolve;
+    });
+
+    this.localInflightAttempts.set(params.attemptId, {
+      operationId: params.operationId,
+      abortController,
+      settledPromise,
+    });
+
+    let providerFileId: string;
+    try {
+      const preWriteOp = await this.prismaService.client.evidenceUploadOperation.findUnique({
+        where: { id: params.operationId },
+        select: { canceledAt: true, currentGeneration: true },
+      });
+
+      if (
+        !preWriteOp ||
+        preWriteOp.canceledAt !== null ||
+        preWriteOp.currentGeneration !== params.generation
+      ) {
+        await this.prismaService.client.$executeRaw`
+          UPDATE "evidence_upload_attempts"
+          SET
+            "state" = 'RejectedNoCommit'::"upload_attempt_state",
+            "settled_at" = CURRENT_TIMESTAMP,
+            "failure_code" = 'CANCELED_BEFORE_WRITE'
+          WHERE "id" = ${params.attemptId}::uuid
+        `;
+        throw new EvidenceOperationException({
+          status: HttpStatus.CONFLICT,
+          code: 'UPLOAD_CANCELED',
+          message: 'Upload operation was canceled or superseded before storage write.',
+          operationId: params.operationId,
+          evidenceId: params.evidenceId,
+        });
+      }
+
+      let reconciledExisting = false;
+      if (params.generation > 1) {
+        const locatedBeforePut = await this.storage.locate(params.storageKey);
+        if (locatedBeforePut !== null) {
+          if (
+            locatedBeforePut.sha256 !== params.expectedSha256 ||
+            locatedBeforePut.byteSize !== params.expectedByteSize
+          ) {
+            await this.recordAttemptOutcomeAndDormantFail({
+              operationId: params.operationId,
+              evidenceId: params.evidenceId,
+              attemptId: params.attemptId,
+              attemptState: UploadAttemptState.Committed,
+              failureCode: 'INTEGRITY_MISMATCH',
+              canReleaseQuotaIfAlone: false,
+            });
+            throw new EvidenceOperationException({
+              status: HttpStatus.CONFLICT,
+              code: 'STORAGE_INTEGRITY_CONFLICT',
+              message:
+                'Stored object metadata did not match expected SHA-256 and byte size; item retained for reconciliation.',
+              operationId: params.operationId,
+              evidenceId: params.evidenceId,
+              state: EvidenceState.Failed,
+            });
+          }
+          providerFileId = locatedBeforePut.providerFileId;
+          reconciledExisting = true;
+          await this.prismaService.client.$executeRaw`
+            UPDATE "evidence_upload_attempts"
+            SET
+              "state" = 'Committed'::"upload_attempt_state",
+              "settled_at" = CURRENT_TIMESTAMP
+            WHERE "id" = ${params.attemptId}::uuid
+          `;
+        }
+      }
+
+      if (!reconciledExisting) {
+        const readStream = fs.createReadStream(params.tempFilePath);
+        try {
+          const stored = await this.storage.putOnce(
+            params.storageKey,
+            readStream,
+            params.expectedMimeType,
+            params.expectedSha256,
+            {
+              byteSize: params.expectedByteSize,
+              signal: abortController.signal,
+            },
+          );
+
+          if (
+            stored.sha256 !== params.expectedSha256 ||
+            (stored.byteSize !== null && stored.byteSize !== params.expectedByteSize)
+          ) {
+            await this.recordAttemptOutcomeAndDormantFail({
+              operationId: params.operationId,
+              evidenceId: params.evidenceId,
+              attemptId: params.attemptId,
+              attemptState: UploadAttemptState.Committed,
+              failureCode: 'INTEGRITY_MISMATCH',
+              canReleaseQuotaIfAlone: false,
+            });
+            throw new EvidenceOperationException({
+              status: HttpStatus.CONFLICT,
+              code: 'STORAGE_INTEGRITY_CONFLICT',
+              message:
+                'Stored object metadata did not match expected SHA-256 and byte size; item retained for reconciliation.',
+              operationId: params.operationId,
+              evidenceId: params.evidenceId,
+              state: EvidenceState.Failed,
+            });
+          }
+
+          providerFileId = stored.providerFileId;
+          await this.prismaService.client.$executeRaw`
+            UPDATE "evidence_upload_attempts"
+            SET
+              "state" = 'Committed'::"upload_attempt_state",
+              "settled_at" = CURRENT_TIMESTAMP
+            WHERE "id" = ${params.attemptId}::uuid
+          `;
+        } catch (error: unknown) {
+          readStream.destroy();
+
+          if (error instanceof EvidenceOperationException) {
+            throw error;
+          }
+
+          if (error instanceof StoragePreconditionFailedError) {
+            const located = await this.storage.locate(params.storageKey);
+            if (!located) {
+              await this.recordAttemptOutcomeAndDormantFail({
+                operationId: params.operationId,
+                evidenceId: params.evidenceId,
+                attemptId: params.attemptId,
+                attemptState: UploadAttemptState.Uncertain,
+                failureCode: 'PRECONDITION_412_MISSING_HEAD',
+                canReleaseQuotaIfAlone: false,
+              });
+              throw new EvidenceOperationException({
+                status: HttpStatus.SERVICE_UNAVAILABLE,
+                code: 'STORAGE_UNAVAILABLE',
+                message:
+                  'Storage reported a conditional conflict without readable metadata. Retry or reconcile.',
+                operationId: params.operationId,
+                evidenceId: params.evidenceId,
+                state: EvidenceState.Failed,
+              });
+            }
+
+            if (
+              located.sha256 !== params.expectedSha256 ||
+              located.byteSize !== params.expectedByteSize
+            ) {
+              await this.recordAttemptOutcomeAndDormantFail({
+                operationId: params.operationId,
+                evidenceId: params.evidenceId,
+                attemptId: params.attemptId,
+                attemptState: UploadAttemptState.Committed,
+                failureCode: 'INTEGRITY_MISMATCH',
+                canReleaseQuotaIfAlone: false,
+              });
+              throw new EvidenceOperationException({
+                status: HttpStatus.CONFLICT,
+                code: 'STORAGE_INTEGRITY_CONFLICT',
+                message:
+                  'Existing storage object SHA-256 or byte size mismatched the upload operation.',
+                operationId: params.operationId,
+                evidenceId: params.evidenceId,
+                state: EvidenceState.Failed,
+              });
+            }
+
+            providerFileId = located.providerFileId;
+            await this.prismaService.client.$executeRaw`
+              UPDATE "evidence_upload_attempts"
+              SET
+                "state" = 'Committed'::"upload_attempt_state",
+                "settled_at" = CURRENT_TIMESTAMP
+              WHERE "id" = ${params.attemptId}::uuid
+            `;
+          } else if (error instanceof StorageProviderRejectedError) {
+            await this.recordAttemptOutcomeAndDormantFail({
+              operationId: params.operationId,
+              evidenceId: params.evidenceId,
+              attemptId: params.attemptId,
+              attemptState: UploadAttemptState.RejectedNoCommit,
+              failureCode: 'PROVIDER_REJECTED',
+              canReleaseQuotaIfAlone: true,
+            });
+            throw new EvidenceOperationException({
+              status: HttpStatus.SERVICE_UNAVAILABLE,
+              code: 'STORAGE_UNAVAILABLE',
+              message:
+                'Evidence storage rejected the upload before commit. Retry or discard this operation.',
+              operationId: params.operationId,
+              evidenceId: params.evidenceId,
+              state: EvidenceState.Failed,
+            });
+          } else {
+            const code =
+              error instanceof StorageUncertainWriteError ? 'UNCERTAIN_WRITE' : 'UNKNOWN_WRITE_ERROR';
+            await this.recordAttemptOutcomeAndDormantFail({
+              operationId: params.operationId,
+              evidenceId: params.evidenceId,
+              attemptId: params.attemptId,
+              attemptState: UploadAttemptState.Uncertain,
+              failureCode: code,
+              canReleaseQuotaIfAlone: false,
+            });
+            throw new EvidenceOperationException({
+              status: HttpStatus.SERVICE_UNAVAILABLE,
+              code: 'STORAGE_UNAVAILABLE',
+              message:
+                'Evidence storage transfer failed with uncertain status. Retry or discard this operation.',
+              operationId: params.operationId,
+              evidenceId: params.evidenceId,
+              state: EvidenceState.Failed,
+            });
+          }
+        }
+      }
+    } finally {
+      this.localInflightAttempts.delete(params.attemptId);
+      resolveInflight();
+    }
+
+    // Provider write/reconciliation succeeded; stop heartbeat and finalize Ready with DB fencing.
+    await params.heartbeat.stop();
+
+    try {
+      if (this.faultHooks?.onBeforeFinalizeReady) {
+        await this.faultHooks.onBeforeFinalizeReady(params.operationId);
+      }
+
+      const finalized = await this.prismaService.client.$transaction(async (tx) => {
+        const opRows = await tx.$queryRaw<
+          Array<{
+            status: string;
+            current_generation: number;
+            canceled_at: Date | null;
+            lease_live: boolean;
+          }>
+        >`
+          SELECT
+            "status"::text AS "status",
+            "current_generation",
+            "canceled_at",
+            ("lease_expires_at" IS NOT NULL AND "lease_expires_at" > CURRENT_TIMESTAMP) AS "lease_live"
+          FROM "evidence_upload_operations"
+          WHERE "id" = ${params.operationId}::uuid
+          FOR UPDATE
+        `;
+        const opRow = opRows[0];
+        if (
+          !opRow ||
+          opRow.canceled_at !== null ||
+          opRow.status === UploadOperationStatus.DeletionPending ||
+          opRow.status === UploadOperationStatus.Deleted ||
+          opRow.current_generation !== params.generation ||
+          !opRow.lease_live
+        ) {
+          throw new EvidenceOperationException({
+            status: HttpStatus.CONFLICT,
+            code: 'UPLOAD_FENCED',
+            message:
+              'Upload operation was canceled, expired, or superseded before finalization.',
+            operationId: params.operationId,
+            evidenceId: params.evidenceId,
+          });
+        }
+
+        const updatedEvidence = await tx.evidence.update({
+          where: { id: params.evidenceId },
+          data: {
+            state: EvidenceState.Ready,
+            providerFileId: providerFileId!,
+          },
+        });
+
+        await tx.$executeRaw`
+          UPDATE "evidence_upload_operations"
+          SET
+            "status" = 'Completed'::"upload_operation_status",
+            "completed_at" = CURRENT_TIMESTAMP,
+            "reserved_bytes" = 0,
+            "lease_expires_at" = NULL,
+            "updated_at" = CURRENT_TIMESTAMP
+          WHERE "id" = ${params.operationId}::uuid
+        `;
+
+        return updatedEvidence;
+      });
+
+      return toEvidenceDto(finalized, null);
+    } catch (error: unknown) {
+      if (error instanceof EvidenceOperationException) {
+        throw error;
+      }
+
+      // DB finalization failed after object was uploaded: release active lease so owner is not stuck,
+      // while retaining quota reservation and Pending/Failed record for retry or reconciliation.
+      await this.prismaService.client
+        .$transaction(async (tx) => {
+          await tx.$executeRaw`
+            UPDATE "evidence_upload_operations"
+            SET
+              "status" = 'Failed'::"upload_operation_status",
+              "lease_expires_at" = NULL,
+              "updated_at" = CURRENT_TIMESTAMP
+            WHERE "id" = ${params.operationId}::uuid
+              AND "canceled_at" IS NULL
+              AND "status" <> 'Completed'
+          `;
+          await tx.$executeRaw`
+            UPDATE "evidence"
+            SET
+              "state" = 'Failed'::"evidence_state",
+              "updated_at" = CURRENT_TIMESTAMP
+            WHERE "id" = ${params.evidenceId}::uuid
+              AND "state" = 'Pending'
+          `;
+        })
+        .catch(() => undefined);
+
+      throw new EvidenceOperationException({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        code: 'FINALIZATION_FAILED',
+        message:
+          'Evidence bytes were stored but database finalization failed. Retry to reconcile this operation.',
+        operationId: params.operationId,
+        evidenceId: params.evidenceId,
+        state: EvidenceState.Failed,
+      });
+    }
+  }
+
+  private async recordAttemptOutcomeAndDormantFail(params: {
+    readonly operationId: string;
+    readonly evidenceId: string;
+    readonly attemptId: string;
+    readonly attemptState: UploadAttemptState;
+    readonly failureCode: string;
+    readonly canReleaseQuotaIfAlone: boolean;
+  }): Promise<void> {
+    await this.prismaService.client.$transaction(async (tx) => {
+      if (
+        params.attemptState === UploadAttemptState.Committed ||
+        params.attemptState === UploadAttemptState.RejectedNoCommit
+      ) {
+        await tx.$executeRaw`
+          UPDATE "evidence_upload_attempts"
+          SET
+            "state" = ${params.attemptState}::"upload_attempt_state",
+            "settled_at" = CURRENT_TIMESTAMP,
+            "failure_code" = ${params.failureCode}
+          WHERE "id" = ${params.attemptId}::uuid
+        `;
+      } else {
+        await tx.$executeRaw`
+          UPDATE "evidence_upload_attempts"
+          SET
+            "state" = ${params.attemptState}::"upload_attempt_state",
+            "failure_code" = ${params.failureCode}
+          WHERE "id" = ${params.attemptId}::uuid
+        `;
+      }
+
+      const unresolvedRows = await tx.$queryRaw<Array<{ cnt: number }>>`
+        SELECT COUNT(*)::int AS "cnt"
+        FROM "evidence_upload_attempts"
+        WHERE "operation_id" = ${params.operationId}::uuid
+          AND "state" IN ('Committed', 'Uncertain', 'InFlight')
+      `;
+      const releaseQuota =
+        params.canReleaseQuotaIfAlone && (unresolvedRows[0]?.cnt ?? 0) === 0;
+
+      if (releaseQuota) {
+        await tx.$executeRaw`
+          UPDATE "evidence_upload_operations"
+          SET
+            "status" = 'Failed'::"upload_operation_status",
+            "lease_expires_at" = NULL,
+            "reserved_bytes" = 0,
+            "updated_at" = CURRENT_TIMESTAMP
+          WHERE "id" = ${params.operationId}::uuid
+            AND "canceled_at" IS NULL
+            AND "status" <> 'Completed'
+        `;
+      } else {
+        await tx.$executeRaw`
+          UPDATE "evidence_upload_operations"
+          SET
+            "status" = 'Failed'::"upload_operation_status",
+            "lease_expires_at" = NULL,
+            "updated_at" = CURRENT_TIMESTAMP
+          WHERE "id" = ${params.operationId}::uuid
+            AND "canceled_at" IS NULL
+            AND "status" <> 'Completed'
+        `;
+      }
+
+      await tx.$executeRaw`
+        UPDATE "evidence"
+        SET
+          "state" = 'Failed'::"evidence_state",
+          "updated_at" = CURRENT_TIMESTAMP
+        WHERE "id" = ${params.evidenceId}::uuid
+          AND "state" IN ('Pending', 'Failed')
+      `;
+    });
+  }
+
+  public async discardUploadOperation(
+    actor: AuthenticatedActor | undefined,
+    rawOperationId: string,
+  ): Promise<DiscardEvidenceResponseDto> {
+    assertAuthorizedDomainActor(actor);
+    const operationId = assertValidUuidField('operationId', rawOperationId);
+
+    const canceledInfo = await this.prismaService.client.$transaction(async (tx) => {
+      const opRows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          owner_id: string;
+          evidence_id: string | null;
+          storage_key: string;
+          status: string;
+          validated_byte_size: number | null;
+        }>
+      >`
+        SELECT
+          "id",
+          "owner_id",
+          "evidence_id",
+          "storage_key",
+          "status"::text AS "status",
+          "validated_byte_size"
+        FROM "evidence_upload_operations"
+        WHERE "id" = ${operationId}::uuid
+        FOR UPDATE
+      `;
+
+      const opRow = opRows[0];
+      if (!opRow || opRow.owner_id !== actor.ownerId || !opRow.evidence_id) {
+        throw new NotFoundException();
+      }
+
+      const evRows = await tx.$queryRaw<Array<{ id: string; state: string }>>`
+        SELECT "id", "state"::text AS "state"
+        FROM "evidence"
+        WHERE "id" = ${opRow.evidence_id}::uuid
+        FOR UPDATE
+      `;
+      const evRow = evRows[0];
+      if (!evRow) {
+        throw new NotFoundException();
+      }
+
+      if (
+        opRow.status === UploadOperationStatus.Completed ||
+        evRow.state === EvidenceState.Ready
+      ) {
+        throw new EvidenceOperationException({
+          status: HttpStatus.CONFLICT,
+          code: 'EVIDENCE_ALREADY_READY',
+          message: 'Ready evidence cannot be discarded through unfinished-upload discard.',
+          operationId,
+          evidenceId: evRow.id,
+        });
+      }
+
+      if (
+        opRow.status === UploadOperationStatus.Deleted &&
+        evRow.state === EvidenceState.Deleted
+      ) {
+        return {
+          alreadyDeleted: true,
+          evidenceId: evRow.id,
+          storageKey: opRow.storage_key,
+        };
+      }
+
+      const retainBytes = BigInt(opRow.validated_byte_size ?? 0);
+      await tx.$executeRaw`
+        UPDATE "evidence_upload_operations"
+        SET
+          "status" = 'DeletionPending'::"upload_operation_status",
+          "canceled_at" = COALESCE("canceled_at", CURRENT_TIMESTAMP),
+          "current_generation" = "current_generation" + 1,
+          "lease_expires_at" = NULL,
+          "reserved_bytes" = CASE
+            WHEN "reserved_bytes" > 0 THEN "reserved_bytes"
+            ELSE ${retainBytes}
+          END,
+          "updated_at" = CURRENT_TIMESTAMP
+        WHERE "id" = ${operationId}::uuid
+      `;
+
+      await tx.$executeRaw`
+        UPDATE "evidence"
+        SET
+          "state" = 'DeletionPending'::"evidence_state",
+          "updated_at" = CURRENT_TIMESTAMP
+        WHERE "id" = ${evRow.id}::uuid
+          AND "state" <> 'Deleted'
+      `;
+
+      return {
+        alreadyDeleted: false,
+        evidenceId: evRow.id,
+        storageKey: opRow.storage_key,
+      };
+    });
+
+    if (canceledInfo.alreadyDeleted) {
+      return {
+        operationId,
+        evidenceId: canceledInfo.evidenceId,
+        state: 'Deleted',
+        quotaReleased: true,
+      };
+    }
+
+    // Signal local in-flight attempts for this operation and wait up to configured grace period.
+    const matchingLocal: LocalInflightAttempt[] = [];
+    for (const entry of this.localInflightAttempts.values()) {
+      if (entry.operationId === operationId) {
+        entry.abortController.abort();
+        matchingLocal.push(entry);
+      }
+    }
+
+    if (matchingLocal.length > 0 && this.env.evidenceDiscardAwaitInflightMs > 0) {
+      await Promise.race([
+        Promise.allSettled(matchingLocal.map((m) => m.settledPromise)),
+        new Promise((resolve) => setTimeout(resolve, this.env.evidenceDiscardAwaitInflightMs)),
+      ]);
+    }
+
+    return this.trySettleDeletionPendingOperation(
+      operationId,
+      canceledInfo.evidenceId,
+      canceledInfo.storageKey,
+      false,
+    );
+  }
+
+  private async trySettleDeletionPendingOperation(
+    operationId: string,
+    evidenceId: string,
+    storageKey: string,
+    forceSettleOrphaned: boolean,
+  ): Promise<DiscardEvidenceResponseDto> {
+    for (const entry of this.localInflightAttempts.values()) {
+      if (entry.operationId === operationId) {
+        return {
+          operationId,
+          evidenceId,
+          state: 'DeletionPending',
+          quotaReleased: false,
+        };
+      }
+    }
+
+    if (!forceSettleOrphaned) {
+      const unsettled = await this.prismaService.client.$queryRaw<Array<{ cnt: number }>>`
+        SELECT COUNT(*)::int AS "cnt"
+        FROM "evidence_upload_attempts"
+        WHERE "operation_id" = ${operationId}::uuid
+          AND "state" IN ('InFlight', 'Uncertain')
+          AND "settle_after" > CURRENT_TIMESTAMP
+      `;
+      if ((unsettled[0]?.cnt ?? 0) > 0) {
+        return {
+          operationId,
+          evidenceId,
+          state: 'DeletionPending',
+          quotaReleased: false,
+        };
+      }
+    }
+
+    try {
+      await this.storage.delete(storageKey);
+      const stillPresent = await this.storage.locate(storageKey);
+      if (stillPresent !== null) {
+        return {
+          operationId,
+          evidenceId,
+          state: 'DeletionPending',
+          quotaReleased: false,
+        };
+      }
+    } catch {
+      return {
+        operationId,
+        evidenceId,
+        state: 'DeletionPending',
+        quotaReleased: false,
+      };
+    }
+
+    await this.prismaService.client.$transaction(async (tx) => {
+      await tx.$executeRaw`
+        UPDATE "evidence_upload_attempts"
+        SET
+          "state" = 'RejectedNoCommit'::"upload_attempt_state",
+          "settled_at" = CURRENT_TIMESTAMP,
+          "failure_code" = COALESCE("failure_code", 'SETTLED_ON_DISCARD')
+        WHERE "operation_id" = ${operationId}::uuid
+          AND "state" IN ('InFlight', 'Uncertain')
+      `;
+
+      await tx.$executeRaw`
+        UPDATE "evidence"
+        SET
+          "state" = 'Deleted'::"evidence_state",
+          "deleted_at" = COALESCE("deleted_at", CURRENT_TIMESTAMP),
+          "title" = NULL,
+          "description" = NULL,
+          "source_label" = NULL,
+          "tags" = ARRAY[]::TEXT[],
+          "captured_at" = NULL,
+          "sanitized_url" = NULL,
+          "page_title" = NULL,
+          "viewport" = NULL,
+          "tested_browser" = NULL,
+          "body" = NULL,
+          "storage_key" = NULL,
+          "provider_file_id" = NULL,
+          "original_filename" = NULL,
+          "mime_type" = NULL,
+          "byte_size" = NULL,
+          "sha256" = NULL,
+          "pixel_width" = NULL,
+          "pixel_height" = NULL,
+          "updated_at" = CURRENT_TIMESTAMP
+        WHERE "id" = ${evidenceId}::uuid
+      `;
+
+      await tx.$executeRaw`
+        UPDATE "evidence_upload_operations"
+        SET
+          "status" = 'Deleted'::"upload_operation_status",
+          "deleted_at" = COALESCE("deleted_at", CURRENT_TIMESTAMP),
+          "reserved_bytes" = 0,
+          "lease_expires_at" = NULL,
+          "updated_at" = CURRENT_TIMESTAMP
+        WHERE "id" = ${operationId}::uuid
+      `;
+    });
+
+    return {
+      operationId,
+      evidenceId,
+      state: 'Deleted',
+      quotaReleased: true,
+    };
+  }
+
+  public async listProjectEvidence(
+    actor: AuthenticatedActor | undefined,
+    rawProjectId: string,
+    options: ListEvidenceOptions = {},
+  ): Promise<EvidenceListResponseDto> {
+    assertAuthorizedDomainActor(actor);
+    const projectId = assertValidUuidField('projectId', rawProjectId);
+    const sessionId =
+      options.sessionId !== undefined
+        ? assertValidUuidField('sessionId', options.sessionId)
+        : null;
+    const limit = options.limit ?? EVIDENCE_LIST_DEFAULT_LIMIT;
+    if (!Number.isInteger(limit) || limit < 1 || limit > EVIDENCE_LIST_MAX_LIMIT) {
+      throw new RequestValidationException([
+        { field: 'limit', issues: ['Property "limit" failed "listLimitRange" validation.'] },
+      ]);
+    }
+    const decodedCursor =
+      options.cursor !== undefined ? decodeEvidenceCursor(options.cursor) : null;
+
+    const project = await this.prismaService.client.project.findUnique({
+      where: { id: projectId },
+      select: { id: true },
+    });
+    if (!project) {
+      throw new NotFoundException();
+    }
+
+    if (sessionId !== null) {
+      const session = await this.prismaService.client.testSession.findFirst({
+        where: { id: sessionId, projectId },
+        select: { id: true },
+      });
+      if (!session) {
+        throw new NotFoundException();
+      }
+    }
+
+    const takePlusOne = limit + 1;
+    let rows: EvidenceListQueryRow[];
+
+    if (sessionId !== null && decodedCursor !== null) {
+      rows = await this.prismaService.client.$queryRaw<EvidenceListQueryRow[]>`
+        SELECT
+          e."id",
+          op."id" AS "operationId",
+          e."project_id" AS "projectId",
+          e."session_id" AS "sessionId",
+          e."kind",
+          e."state",
+          e."title",
+          e."description",
+          e."source_label" AS "sourceLabel",
+          e."tags",
+          e."captured_at" AS "capturedAt",
+          e."submitted_at" AS "submittedAt",
+          e."sanitized_url" AS "sanitizedUrl",
+          e."page_title" AS "pageTitle",
+          e."viewport",
+          e."tested_browser" AS "testedBrowser",
+          e."mime_type" AS "mimeType",
+          e."byte_size" AS "byteSize",
+          e."sha256",
+          e."pixel_width" AS "pixelWidth",
+          e."pixel_height" AS "pixelHeight",
+          to_char(e."submitted_at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "submittedAtCursor"
+        FROM "evidence" e
+        LEFT JOIN "evidence_upload_operations" op ON op."evidence_id" = e."id"
+        WHERE e."project_id" = ${projectId}::uuid
+          AND e."created_by" = ${actor.ownerId}::uuid
+          AND e."session_id" = ${sessionId}::uuid
+          AND e."state" <> 'Deleted'
+          AND (e."submitted_at", e."id") < (${decodedCursor.submittedAt}::timestamptz, ${decodedCursor.id}::uuid)
+        ORDER BY e."submitted_at" DESC, e."id" DESC
+        LIMIT ${takePlusOne}
+      `;
+    } else if (sessionId !== null) {
+      rows = await this.prismaService.client.$queryRaw<EvidenceListQueryRow[]>`
+        SELECT
+          e."id",
+          op."id" AS "operationId",
+          e."project_id" AS "projectId",
+          e."session_id" AS "sessionId",
+          e."kind",
+          e."state",
+          e."title",
+          e."description",
+          e."source_label" AS "sourceLabel",
+          e."tags",
+          e."captured_at" AS "capturedAt",
+          e."submitted_at" AS "submittedAt",
+          e."sanitized_url" AS "sanitizedUrl",
+          e."page_title" AS "pageTitle",
+          e."viewport",
+          e."tested_browser" AS "testedBrowser",
+          e."mime_type" AS "mimeType",
+          e."byte_size" AS "byteSize",
+          e."sha256",
+          e."pixel_width" AS "pixelWidth",
+          e."pixel_height" AS "pixelHeight",
+          to_char(e."submitted_at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "submittedAtCursor"
+        FROM "evidence" e
+        LEFT JOIN "evidence_upload_operations" op ON op."evidence_id" = e."id"
+        WHERE e."project_id" = ${projectId}::uuid
+          AND e."created_by" = ${actor.ownerId}::uuid
+          AND e."session_id" = ${sessionId}::uuid
+          AND e."state" <> 'Deleted'
+        ORDER BY e."submitted_at" DESC, e."id" DESC
+        LIMIT ${takePlusOne}
+      `;
+    } else if (decodedCursor !== null) {
+      rows = await this.prismaService.client.$queryRaw<EvidenceListQueryRow[]>`
+        SELECT
+          e."id",
+          op."id" AS "operationId",
+          e."project_id" AS "projectId",
+          e."session_id" AS "sessionId",
+          e."kind",
+          e."state",
+          e."title",
+          e."description",
+          e."source_label" AS "sourceLabel",
+          e."tags",
+          e."captured_at" AS "capturedAt",
+          e."submitted_at" AS "submittedAt",
+          e."sanitized_url" AS "sanitizedUrl",
+          e."page_title" AS "pageTitle",
+          e."viewport",
+          e."tested_browser" AS "testedBrowser",
+          e."mime_type" AS "mimeType",
+          e."byte_size" AS "byteSize",
+          e."sha256",
+          e."pixel_width" AS "pixelWidth",
+          e."pixel_height" AS "pixelHeight",
+          to_char(e."submitted_at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "submittedAtCursor"
+        FROM "evidence" e
+        LEFT JOIN "evidence_upload_operations" op ON op."evidence_id" = e."id"
+        WHERE e."project_id" = ${projectId}::uuid
+          AND e."created_by" = ${actor.ownerId}::uuid
+          AND e."state" <> 'Deleted'
+          AND (e."submitted_at", e."id") < (${decodedCursor.submittedAt}::timestamptz, ${decodedCursor.id}::uuid)
+        ORDER BY e."submitted_at" DESC, e."id" DESC
+        LIMIT ${takePlusOne}
+      `;
+    } else {
+      rows = await this.prismaService.client.$queryRaw<EvidenceListQueryRow[]>`
+        SELECT
+          e."id",
+          op."id" AS "operationId",
+          e."project_id" AS "projectId",
+          e."session_id" AS "sessionId",
+          e."kind",
+          e."state",
+          e."title",
+          e."description",
+          e."source_label" AS "sourceLabel",
+          e."tags",
+          e."captured_at" AS "capturedAt",
+          e."submitted_at" AS "submittedAt",
+          e."sanitized_url" AS "sanitizedUrl",
+          e."page_title" AS "pageTitle",
+          e."viewport",
+          e."tested_browser" AS "testedBrowser",
+          e."mime_type" AS "mimeType",
+          e."byte_size" AS "byteSize",
+          e."sha256",
+          e."pixel_width" AS "pixelWidth",
+          e."pixel_height" AS "pixelHeight",
+          to_char(e."submitted_at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "submittedAtCursor"
+        FROM "evidence" e
+        LEFT JOIN "evidence_upload_operations" op ON op."evidence_id" = e."id"
+        WHERE e."project_id" = ${projectId}::uuid
+          AND e."created_by" = ${actor.ownerId}::uuid
+          AND e."state" <> 'Deleted'
+        ORDER BY e."submitted_at" DESC, e."id" DESC
+        LIMIT ${takePlusOne}
+      `;
+    }
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const nextCursor = hasMore
+      ? encodeEvidenceCursor({
+          submittedAt: pageRows[pageRows.length - 1]!.submittedAtCursor,
+          id: pageRows[pageRows.length - 1]!.id,
+        })
+      : null;
+
+    const items: EvidenceDto[] = pageRows.map((row) => ({
+      id: row.id,
+      operationId: row.state === EvidenceState.Ready ? null : row.operationId,
+      projectId: row.projectId,
+      sessionId: row.sessionId,
+      kind: row.kind,
+      state: row.state,
+      title: row.title,
+      description: row.description,
+      sourceLabel: row.sourceLabel,
+      tags: [...row.tags],
+      capturedAt: row.capturedAt ? row.capturedAt.toISOString() : null,
+      submittedAt: row.submittedAt.toISOString(),
+      sanitizedUrl: row.sanitizedUrl,
+      pageTitle: row.pageTitle,
+      viewport: row.viewport,
+      testedBrowser: row.testedBrowser,
+      mimeType: row.mimeType,
+      byteSize: row.byteSize,
+      sha256: row.sha256,
+      pixelWidth: row.pixelWidth,
+      pixelHeight: row.pixelHeight,
+      contentPath: row.state === EvidenceState.Ready ? `/api/v1/evidence/${row.id}/content` : null,
+    }));
+
+    return { items, nextCursor };
+  }
+
+  public async getEvidence(
+    actor: AuthenticatedActor | undefined,
+    rawEvidenceId: string,
+  ): Promise<EvidenceDto> {
+    assertAuthorizedDomainActor(actor);
+    const evidenceId = assertValidUuidField('evidenceId', rawEvidenceId);
+
+    const row = await this.prismaService.client.evidence.findFirst({
+      where: {
+        id: evidenceId,
+        createdBy: actor.ownerId,
+      },
+      include: {
+        uploadOperation: {
+          select: { id: true },
+        },
+      },
+    });
+
+    if (!row || row.state === EvidenceState.Deleted) {
+      throw new NotFoundException();
+    }
+
+    return toEvidenceDto(row, row.uploadOperation?.id ?? null);
+  }
+
+  public async openEvidenceContent(
+    actor: AuthenticatedActor | undefined,
+    rawEvidenceId: string,
+  ): Promise<OpenedEvidenceContent> {
+    assertAuthorizedDomainActor(actor);
+    const evidenceId = assertValidUuidField('evidenceId', rawEvidenceId);
+
+    const row = await this.prismaService.client.evidence.findFirst({
+      where: {
+        id: evidenceId,
+        createdBy: actor.ownerId,
+      },
+    });
+
+    if (
+      !row ||
+      row.state !== EvidenceState.Ready ||
+      !row.providerFileId ||
+      !row.mimeType ||
+      row.byteSize === null
+    ) {
+      throw new NotFoundException();
+    }
+
+    try {
+      const stream = await this.storage.read(row.providerFileId);
+      return {
+        mimeType: row.mimeType,
+        byteSize: row.byteSize,
+        stream,
+      };
+    } catch (error: unknown) {
+      if (error instanceof StorageObjectNotFoundError) {
+        throw new NotFoundException();
+      }
+      throw new EvidenceOperationException({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        code: 'STORAGE_UNAVAILABLE',
+        message: 'Stored evidence bytes are temporarily unavailable.',
+        evidenceId,
+      });
+    }
+  }
+
+  public async getOwnerQuotaSnapshot(actor: AuthenticatedActor | undefined): Promise<{
+    readonly quotaBytes: number;
+    readonly usedBytes: number;
+    readonly reservedBytes: number;
+    readonly activeUploads: number;
+  }> {
+    assertAuthorizedDomainActor(actor);
+
+    const rows = await this.prismaService.client.$queryRaw<
+      Array<{ used: bigint; reserved: bigint; active: number }>
+    >`
+      SELECT
+        (
+          SELECT COALESCE(SUM("byte_size"), 0)::bigint
+          FROM "evidence"
+          WHERE "created_by" = ${actor.ownerId}::uuid AND "state" = 'Ready'
+        ) AS "used",
+        (
+          SELECT COALESCE(SUM("reserved_bytes"), 0)::bigint
+          FROM "evidence_upload_operations"
+          WHERE "owner_id" = ${actor.ownerId}::uuid
+            AND "reserved_bytes" > 0
+            AND NOT ("status" = 'PreReceipt' AND "lease_expires_at" <= CURRENT_TIMESTAMP)
+        ) AS "reserved",
+        (
+          SELECT COUNT(*)::int
+          FROM "evidence_upload_operations"
+          WHERE "owner_id" = ${actor.ownerId}::uuid
+            AND "lease_expires_at" > CURRENT_TIMESTAMP
+        ) AS "active"
+    `;
+
+    return {
+      quotaBytes: this.env.evidenceQuotaBytes,
+      usedBytes: Number(rows[0]?.used ?? 0n),
+      reservedBytes: Number(rows[0]?.reserved ?? 0n),
+      activeUploads: rows[0]?.active ?? 0,
+    };
+  }
+
+  public async reconcileUnresolvedOperations(
+    actor: AuthenticatedActor | undefined,
+    options: ReconcileEvidenceOptions = {},
+  ): Promise<ReconcileEvidenceSummary> {
+    assertAuthorizedDomainActor(actor);
+
+    const dryRun = Boolean(options.dryRun);
+    const forceSettleOrphaned = Boolean(options.forceSettleOrphaned);
+    const filterOperationId = options.operationId
+      ? assertValidUuidField('operationId', options.operationId)
+      : null;
+
+    let prunedPreReceiptCount = 0;
+    let cleanedTempFilesCount = 0;
+
+    if (!dryRun) {
+      const pruned = await this.prismaService.client.$executeRaw`
+        DELETE FROM "evidence_upload_operations"
+        WHERE "owner_id" = ${actor.ownerId}::uuid
+          AND "status" = 'PreReceipt'
+          AND "lease_expires_at" <= CURRENT_TIMESTAMP
+      `;
+      prunedPreReceiptCount = Number(pruned);
+      if (this.localInflightAttempts.size === 0) {
+        cleanedTempFilesCount = await this.tempManager.cleanupOrphanedFiles();
+      }
+    }
+
+    const candidates = filterOperationId
+      ? await this.prismaService.client.$queryRaw<
+          Array<{
+            id: string;
+            evidence_id: string;
+            storage_key: string;
+            status: string;
+            validated_sha256: string;
+            validated_byte_size: number;
+            canceled_at: Date | null;
+            lease_live: boolean;
+          }>
+        >`
+          SELECT
+            "id",
+            "evidence_id",
+            "storage_key",
+            "status"::text AS "status",
+            "validated_sha256",
+            "validated_byte_size",
+            "canceled_at",
+            ("lease_expires_at" IS NOT NULL AND "lease_expires_at" > CURRENT_TIMESTAMP) AS "lease_live"
+          FROM "evidence_upload_operations"
+          WHERE "owner_id" = ${actor.ownerId}::uuid
+            AND "id" = ${filterOperationId}::uuid
+            AND "status" IN ('Pending', 'Failed', 'DeletionPending')
+          ORDER BY "created_at" ASC
+        `
+      : await this.prismaService.client.$queryRaw<
+          Array<{
+            id: string;
+            evidence_id: string;
+            storage_key: string;
+            status: string;
+            validated_sha256: string;
+            validated_byte_size: number;
+            canceled_at: Date | null;
+            lease_live: boolean;
+          }>
+        >`
+          SELECT
+            "id",
+            "evidence_id",
+            "storage_key",
+            "status"::text AS "status",
+            "validated_sha256",
+            "validated_byte_size",
+            "canceled_at",
+            ("lease_expires_at" IS NOT NULL AND "lease_expires_at" > CURRENT_TIMESTAMP) AS "lease_live"
+          FROM "evidence_upload_operations"
+          WHERE "owner_id" = ${actor.ownerId}::uuid
+            AND "status" IN ('Pending', 'Failed', 'DeletionPending')
+          ORDER BY "created_at" ASC
+        `;
+
+    const finalizedReady: string[] = [];
+    const completedDeletions: string[] = [];
+    const releasedDormantFailed: string[] = [];
+    const integrityConflicts: string[] = [];
+    const deferredUncertain: string[] = [];
+
+    for (const op of candidates) {
+      if (op.lease_live && !forceSettleOrphaned) {
+        deferredUncertain.push(op.id);
+        continue;
+      }
+
+      if (op.canceled_at !== null || op.status === UploadOperationStatus.DeletionPending) {
+        if (dryRun) {
+          deferredUncertain.push(op.id);
+          continue;
+        }
+        const res = await this.trySettleDeletionPendingOperation(
+          op.id,
+          op.evidence_id,
+          op.storage_key,
+          forceSettleOrphaned,
+        );
+        if (res.state === 'Deleted') {
+          completedDeletions.push(op.id);
+        } else {
+          deferredUncertain.push(op.id);
+        }
+        continue;
+      }
+
+      const located = await this.storage.locate(op.storage_key);
+      if (located !== null) {
+        if (
+          located.sha256 !== op.validated_sha256 ||
+          located.byteSize !== op.validated_byte_size
+        ) {
+          integrityConflicts.push(op.id);
+          if (!dryRun) {
+            await this.prismaService.client.$transaction(async (tx) => {
+              await tx.$executeRaw`
+                UPDATE "evidence_upload_operations"
+                SET
+                  "status" = 'Failed'::"upload_operation_status",
+                  "lease_expires_at" = NULL,
+                  "updated_at" = CURRENT_TIMESTAMP
+                WHERE "id" = ${op.id}::uuid
+                  AND "canceled_at" IS NULL
+                  AND "status" <> 'Completed'
+              `;
+              await tx.$executeRaw`
+                UPDATE "evidence"
+                SET "state" = 'Failed'::"evidence_state", "updated_at" = CURRENT_TIMESTAMP
+                WHERE "id" = ${op.evidence_id}::uuid
+                  AND "state" IN ('Pending', 'Failed')
+              `;
+            });
+          }
+          continue;
+        }
+
+        if (!dryRun) {
+          const didFinalize = await this.prismaService.client.$transaction(async (tx) => {
+            const locked = await tx.$queryRaw<
+              Array<{ canceled_at: Date | null; status: string }>
+            >`
+              SELECT "canceled_at", "status"::text AS "status"
+              FROM "evidence_upload_operations"
+              WHERE "id" = ${op.id}::uuid
+              FOR UPDATE
+            `;
+            if (!locked[0] || locked[0].canceled_at !== null) {
+              return false;
+            }
+            if (locked[0].status === UploadOperationStatus.Completed) {
+              return true;
+            }
+
+            await tx.$executeRaw`
+              UPDATE "evidence_upload_attempts"
+              SET
+                "state" = 'Committed'::"upload_attempt_state",
+                "settled_at" = COALESCE("settled_at", CURRENT_TIMESTAMP)
+              WHERE "operation_id" = ${op.id}::uuid
+                AND "state" IN ('InFlight', 'Uncertain')
+            `;
+
+            await tx.evidence.update({
+              where: { id: op.evidence_id },
+              data: {
+                state: EvidenceState.Ready,
+                providerFileId: located.providerFileId,
+              },
+            });
+
+            await tx.$executeRaw`
+              UPDATE "evidence_upload_operations"
+              SET
+                "status" = 'Completed'::"upload_operation_status",
+                "completed_at" = CURRENT_TIMESTAMP,
+                "reserved_bytes" = 0,
+                "lease_expires_at" = NULL,
+                "updated_at" = CURRENT_TIMESTAMP
+              WHERE "id" = ${op.id}::uuid
+            `;
+
+            return true;
+          });
+          if (didFinalize) {
+            finalizedReady.push(op.id);
+          } else {
+            deferredUncertain.push(op.id);
+          }
+        } else {
+          finalizedReady.push(op.id);
+        }
+        continue;
+      }
+
+      // located === null (HEAD 404): only settle and release reservation if no tracked write can still commit!
+      const unsettledAttempts = await this.prismaService.client.$queryRaw<Array<{ cnt: number }>>`
+        SELECT COUNT(*)::int AS "cnt"
+        FROM "evidence_upload_attempts"
+        WHERE "operation_id" = ${op.id}::uuid
+          AND "state" IN ('InFlight', 'Uncertain')
+          AND "settle_after" > CURRENT_TIMESTAMP
+      `;
+
+      if (!forceSettleOrphaned && (unsettledAttempts[0]?.cnt ?? 0) > 0) {
+        deferredUncertain.push(op.id);
+        continue;
+      }
+
+      if (!dryRun) {
+        await this.prismaService.client.$transaction(async (tx) => {
+          await tx.$executeRaw`
+            UPDATE "evidence_upload_attempts"
+            SET
+              "state" = 'RejectedNoCommit'::"upload_attempt_state",
+              "settled_at" = CURRENT_TIMESTAMP,
+              "failure_code" = COALESCE("failure_code", 'SETTLED_ABSENT_ON_RECONCILE')
+            WHERE "operation_id" = ${op.id}::uuid
+              AND "state" IN ('InFlight', 'Uncertain')
+          `;
+          await tx.$executeRaw`
+            UPDATE "evidence_upload_operations"
+            SET
+              "status" = 'Failed'::"upload_operation_status",
+              "reserved_bytes" = 0,
+              "lease_expires_at" = NULL,
+              "updated_at" = CURRENT_TIMESTAMP
+            WHERE "id" = ${op.id}::uuid
+              AND "canceled_at" IS NULL
+              AND "status" <> 'Completed'
+          `;
+          await tx.$executeRaw`
+            UPDATE "evidence"
+            SET "state" = 'Failed'::"evidence_state", "updated_at" = CURRENT_TIMESTAMP
+            WHERE "id" = ${op.evidence_id}::uuid
+              AND "state" = 'Pending'
+          `;
+        });
+      }
+      releasedDormantFailed.push(op.id);
+    }
+
+    return {
+      inspectedOperations: candidates.length,
+      finalizedReady,
+      completedDeletions,
+      releasedDormantFailed,
+      integrityConflicts,
+      deferredUncertain,
+      prunedPreReceiptCount,
+      cleanedTempFilesCount,
+    };
+  }
+}

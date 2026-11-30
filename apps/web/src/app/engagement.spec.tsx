@@ -110,6 +110,13 @@ describe('P1-04 Next.js engagement pages and accessible forms', () => {
           nextCursor: 'cursor_token_next_page_123',
         },
       });
+    vi.spyOn(apiModule, 'fetchProjectEvidenceForOwner').mockResolvedValue({
+      kind: 'ok',
+      data: {
+        items: [],
+        nextCursor: null,
+      },
+    });
 
     const projectUi = await ProjectDetailPage({
       params: Promise.resolve({ clientId: CLIENT_ID, projectId: PROJECT_ID }),

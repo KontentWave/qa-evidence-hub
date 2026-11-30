@@ -24,6 +24,12 @@ export type ListProjectSessionsQuery = NonNullable<
 >;
 export type TestSessionSummary = components['schemas']['SessionDto'];
 export type TestSessionListResponse = components['schemas']['SessionListResponseDto'];
+export type ListProjectEvidenceQuery = NonNullable<
+  paths['/api/v1/projects/{projectId}/evidence']['get']['parameters']['query']
+>;
+export type EvidenceSummary = components['schemas']['EvidenceDto'];
+export type EvidenceListResponse = components['schemas']['EvidenceListResponseDto'];
+export type DiscardEvidenceResponse = components['schemas']['DiscardEvidenceResponseDto'];
 
 export interface CreateApiClientOptions {
   readonly baseUrl: string;

@@ -143,6 +143,7 @@ async function main() {
     NGINX_HTTP_PORT: String(nginxPort),
     APP_ORIGIN: baseOrigin,
     TRUST_PROXY: 'nginx',
+    EVIDENCE_STORAGE_PROVIDER: 'fake',
   });
 
   const compose = (args) =>
@@ -229,6 +230,7 @@ async function main() {
     await runPlaywrightAgainstOrigin(baseOrigin, {
       E2E_OWNER_LOGIN: ownerLogin,
       E2E_OWNER_PASSWORD: ownerPassword,
+      E2E_COMPOSE_PROJECT: project,
     });
   } finally {
     await compose(['down', '-v', '--remove-orphans']).catch(() => undefined);

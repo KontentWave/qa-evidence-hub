@@ -211,6 +211,108 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/evidence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Capture and store a validated PNG or JPEG screenshot in an active project */
+        post: operations["uploadScreenshotEvidence"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/evidence/operations/{operationId}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retry an unfinished Pending or Failed upload operation with identical file bytes */
+        post: operations["retryScreenshotUpload"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/evidence/operations/{operationId}/discard": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel and discard a Pending or Failed upload operation idempotently */
+        post: operations["discardEvidenceUpload"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{projectId}/evidence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List non-deleted evidence items in a project newest-first (50 per page) */
+        get: operations["listProjectEvidence"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/evidence/{evidenceId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get evidence metadata record by ID */
+        get: operations["getEvidence"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/evidence/{evidenceId}/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Stream authenticated Ready screenshot bytes privately without caching */
+        get: operations["getEvidenceContent"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -424,6 +526,83 @@ export interface components {
              * @description Opaque cursor for fetching older sessions, or null when no older sessions remain
              * @example null
              */
+            nextCursor: string | null;
+        };
+        UploadScreenshotMultipartSchemaDto: {
+            /** Format: uuid */
+            projectId: string;
+            /** Format: uuid */
+            sessionId?: string | null;
+            title: string;
+            description?: string | null;
+            sourceLabel?: string | null;
+            /** @description Optional comma-separated or JSON array of tags (up to 20 tags) */
+            tags?: string | null;
+            /** Format: date-time */
+            capturedAt?: string | null;
+            sourceUrl?: string | null;
+            /** @enum {string|null} */
+            urlMode?: "full_path" | "origin_only" | "omit" | null;
+            confirmedSanitizedUrl?: string | null;
+            pageTitle?: string | null;
+            viewport?: string | null;
+            testedBrowser?: string | null;
+            /** Format: binary */
+            file: string;
+        };
+        EvidenceDto: {
+            /** Format: uuid */
+            id: string;
+            /**
+             * Format: uuid
+             * @description Upload operation ID for Pending, Failed, or DeletionPending items
+             */
+            operationId: string | null;
+            /** Format: uuid */
+            projectId: string;
+            /** Format: uuid */
+            sessionId: string | null;
+            /** @enum {string} */
+            kind: "Screenshot" | "Image" | "Text" | "URL" | "File";
+            /** @enum {string} */
+            state: "Pending" | "Ready" | "Failed" | "DeletionPending" | "Deleted";
+            title: string;
+            description: string | null;
+            sourceLabel: string | null;
+            tags: string[];
+            /** Format: date-time */
+            capturedAt: string | null;
+            /** Format: date-time */
+            submittedAt: string;
+            sanitizedUrl: string | null;
+            pageTitle: string | null;
+            viewport: string | null;
+            testedBrowser: string | null;
+            mimeType: string | null;
+            byteSize: number | null;
+            sha256: string | null;
+            pixelWidth: number | null;
+            pixelHeight: number | null;
+            /** @description Same-origin private content endpoint when state is Ready */
+            contentPath: string | null;
+        };
+        RetryScreenshotMultipartSchemaDto: {
+            /** Format: binary */
+            file: string;
+        };
+        DiscardEvidenceBodyDto: Record<string, never>;
+        DiscardEvidenceResponseDto: {
+            /** Format: uuid */
+            operationId: string;
+            /** Format: uuid */
+            evidenceId: string;
+            /** @enum {string} */
+            state: "DeletionPending" | "Deleted";
+            quotaReleased: boolean;
+        };
+        EvidenceListResponseDto: {
+            items: components["schemas"]["EvidenceDto"][];
+            /** @description Opaque cursor for older evidence items, or null on the final page */
             nextCursor: string | null;
         };
     };
@@ -1044,6 +1223,353 @@ export interface operations {
                 content?: never;
             };
             /** @description Project or test session was not found, or parent mismatch */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    uploadScreenshotEvidence: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Session-bound anti-CSRF token */
+                "X-CSRF-Token": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["UploadScreenshotMultipartSchemaDto"];
+            };
+        };
+        responses: {
+            /** @description Screenshot evidence stored and finalized Ready */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvidenceDto"];
+                };
+            };
+            /** @description Validation failed before provider upload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication is required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid Origin or X-CSRF-Token */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Target project or session was not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Project archived, active upload lease occupied, quota exceeded, or integrity conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description File exceeds the 10 MiB (10,485,760-byte) limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Storage write or finalization failed; retry or discard using returned operationId */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    retryScreenshotUpload: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Session-bound anti-CSRF token */
+                "X-CSRF-Token": string;
+            };
+            path: {
+                operationId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["RetryScreenshotMultipartSchemaDto"];
+            };
+        };
+        responses: {
+            /** @description Upload operation reconciled and finalized Ready */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvidenceDto"];
+                };
+            };
+            /** @description Invalid operation ID or invalid file submission */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication is required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid Origin or X-CSRF-Token */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Upload operation was not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Retried bytes do not match original operation, canceled operation, or quota/lease conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Storage provider remained unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    discardEvidenceUpload: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Session-bound anti-CSRF token */
+                "X-CSRF-Token": string;
+            };
+            path: {
+                operationId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DiscardEvidenceBodyDto"];
+            };
+        };
+        responses: {
+            /** @description Upload operation canceled and cleaned up (or retained DeletionPending while write settles) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiscardEvidenceResponseDto"];
+                };
+            };
+            /** @description Invalid operation ID or undeclared fields */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication is required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid Origin or X-CSRF-Token */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Upload operation was not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Evidence is already Ready and requires explicit deletion flow */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    listProjectEvidence: {
+        parameters: {
+            query?: {
+                /** @description Optional test session filter within the project */
+                sessionId?: string;
+                /** @description Opaque microsecond keyset cursor returned by a previous page */
+                cursor?: string;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                projectId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Project evidence items */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvidenceListResponseDto"];
+                };
+            };
+            /** @description Invalid project ID, session ID, cursor, or limit */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication is required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Project was not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getEvidence: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                evidenceId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Evidence metadata */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvidenceDto"];
+                };
+            };
+            /** @description Invalid evidence ID */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication is required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Evidence item was not found or deleted */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getEvidenceContent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                evidenceId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Exact submitted screenshot bytes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/png": string;
+                    "image/jpeg": string;
+                };
+            };
+            /** @description Invalid evidence ID */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication is required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Ready evidence content was not found */
             404: {
                 headers: {
                     [name: string]: unknown;

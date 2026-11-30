@@ -1,8 +1,11 @@
+import { CaptureEvidenceForm } from '../../../../../src/components/capture-evidence-form';
 import { CreateSessionForm } from '../../../../../src/components/create-session-form';
+import { EvidenceList } from '../../../../../src/components/evidence-list';
 import { WorkspaceHeader } from '../../../../../src/components/workspace-header';
 import {
   fetchClientDetailForOwner,
   fetchClientProjectDetailForOwner,
+  fetchProjectEvidenceForOwner,
   fetchProjectSessionsForOwner,
   getRawSessionCookie,
   requireAuthenticatedOwner,
@@ -15,7 +18,10 @@ export const dynamic = 'force-dynamic';
 
 export interface ProjectDetailPageProps {
   readonly params: Promise<{ clientId: string; projectId: string }>;
-  readonly searchParams?: Promise<{ cursor?: string | string[] }>;
+  readonly searchParams?: Promise<{
+    cursor?: string | string[];
+    evidenceCursor?: string | string[];
+  }>;
 }
 
 export default async function ProjectDetailPage({
@@ -26,15 +32,24 @@ export default async function ProjectDetailPage({
   const { clientId, projectId } = await params;
   const resolvedSearchParams = searchParams ? await searchParams : undefined;
   const rawCursor = resolvedSearchParams?.cursor;
+  const rawEvidenceCursor = resolvedSearchParams?.evidenceCursor;
 
   if (Array.isArray(rawCursor) || (typeof rawCursor === 'string' && rawCursor.trim().length === 0)) {
     triggerNotFound();
   }
+  if (
+    Array.isArray(rawEvidenceCursor) ||
+    (typeof rawEvidenceCursor === 'string' && rawEvidenceCursor.trim().length === 0)
+  ) {
+    triggerNotFound();
+  }
   const activeCursor = typeof rawCursor === 'string' ? rawCursor.trim() : undefined;
+  const activeEvidenceCursor =
+    typeof rawEvidenceCursor === 'string' ? rawEvidenceCursor.trim() : undefined;
 
   const rawToken = await getRawSessionCookie();
 
-  const [clientRes, projectRes, sessionsRes] = await Promise.all([
+  const [clientRes, projectRes, sessionsRes, evidenceRes] = await Promise.all([
     fetchClientDetailForOwner(clientId, rawToken),
     fetchClientProjectDetailForOwner(clientId, projectId, rawToken),
     fetchProjectSessionsForOwner(
@@ -42,11 +57,17 @@ export default async function ProjectDetailPage({
       rawToken,
       activeCursor ? { cursor: activeCursor } : undefined,
     ),
+    fetchProjectEvidenceForOwner(
+      projectId,
+      rawToken,
+      activeEvidenceCursor ? { cursor: activeEvidenceCursor } : undefined,
+    ),
   ]);
 
   const client = unwrapSsrDataOrRedirect(clientRes);
   const project = unwrapSsrDataOrRedirect(projectRes);
   const sessionPage = unwrapSsrDataOrRedirect(sessionsRes);
+  const evidencePage = unwrapSsrDataOrRedirect(evidenceRes);
 
   if (!client || !project) {
     return (
@@ -205,6 +226,71 @@ export default async function ProjectDetailPage({
                 )}`}
               >
                 Older sessions
+              </a>
+            ) : null}
+          </nav>
+        ) : null}
+      </section>
+
+      <section aria-labelledby="capture-evidence-heading" className="card no-print">
+        <h2 id="capture-evidence-heading">Capture screenshot evidence</h2>
+        {project.status === 'Active' ? (
+          <CaptureEvidenceForm
+            clientId={client.id}
+            ownerTimezone={owner.timezone}
+            projectId={project.id}
+            projectName={project.name}
+            returnPath={`/clients/${client.id}/projects/${project.id}`}
+            sessions={
+              sessionPage
+                ? sessionPage.items.map((s) => ({ id: s.id, purpose: s.purpose }))
+                : []
+            }
+          />
+        ) : (
+          <p className="empty-state">
+            This project is archived and read-only. Existing Ready evidence remains viewable below.
+          </p>
+        )}
+      </section>
+
+      <section aria-labelledby="project-evidence-heading" className="card">
+        <h2 id="project-evidence-heading">Captured screenshot evidence</h2>
+        {evidencePage === null ? (
+          <div className="status-banner status-banner--not-ready" role="alert">
+            <p className="status-heading">Unable to load screenshot evidence</p>
+            <p className="status-detail">
+              The internal API service did not respond. Reload to try again.
+            </p>
+          </div>
+        ) : (
+          <EvidenceList
+            items={evidencePage.items}
+            ownerTimezone={owner.timezone}
+            returnPath={`/clients/${client.id}/projects/${project.id}`}
+            sessionLabelsById={Object.fromEntries(
+              (sessionPage?.items ?? []).map((s) => [s.id, s.purpose]),
+            )}
+          />
+        )}
+        {evidencePage !== null && (activeEvidenceCursor || evidencePage.nextCursor) ? (
+          <nav aria-label="Evidence pagination" className="pagination-nav no-print">
+            {activeEvidenceCursor ? (
+              <a
+                className="pagination-link"
+                href={`/clients/${client.id}/projects/${project.id}`}
+              >
+                Newest evidence
+              </a>
+            ) : null}
+            {evidencePage.nextCursor ? (
+              <a
+                className="pagination-link"
+                href={`/clients/${client.id}/projects/${project.id}?evidenceCursor=${encodeURIComponent(
+                  evidencePage.nextCursor,
+                )}`}
+              >
+                Older evidence
               </a>
             ) : null}
           </nav>

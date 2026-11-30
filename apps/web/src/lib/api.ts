@@ -2,6 +2,9 @@ import 'server-only';
 import {
   type ClientSummary,
   createApiClient,
+  type EvidenceListResponse,
+  type EvidenceSummary,
+  type ListProjectEvidenceQuery,
   type ListProjectSessionsQuery,
   type OwnerSummary,
   type ProjectSummary,
@@ -14,6 +17,9 @@ import { notFound, redirect } from 'next/navigation';
 
 export type {
   ClientSummary,
+  EvidenceListResponse,
+  EvidenceSummary,
+  ListProjectEvidenceQuery,
   ListProjectSessionsQuery,
   OwnerSummary,
   ProjectSummary,
@@ -369,6 +375,44 @@ export async function fetchProjectSessionDetailForOwner(
         params: { path: { projectId, sessionId } },
       },
     );
+    return classifyReadResponse(response.status, data);
+  } catch {
+    return { kind: 'error' };
+  }
+}
+
+export async function fetchProjectEvidenceForOwner(
+  projectId: string,
+  rawSessionCookie?: string,
+  query?: ListProjectEvidenceQuery,
+  customFetch: typeof globalThis.fetch = globalThis.fetch,
+): Promise<SsrReadResult<EvidenceListResponse>> {
+  if (!SAFE_UUID_REGEX.test(projectId)) {
+    return { kind: 'not_found' };
+  }
+  if (query?.sessionId !== undefined && !SAFE_UUID_REGEX.test(query.sessionId)) {
+    return { kind: 'not_found' };
+  }
+  if (query?.cursor !== undefined && !SAFE_SESSION_CURSOR_REGEX.test(query.cursor)) {
+    return { kind: 'not_found' };
+  }
+  const token = rawSessionCookie ?? (await getRawSessionCookie());
+  const client = createAuthenticatedSsrClient(token, customFetch);
+  if (!client) {
+    return { kind: 'unauthorized' };
+  }
+  const normalizedQuery: ListProjectEvidenceQuery = {
+    ...(query?.sessionId !== undefined ? { sessionId: query.sessionId } : {}),
+    ...(query?.cursor !== undefined ? { cursor: query.cursor } : {}),
+    ...(query?.limit !== undefined ? { limit: query.limit } : {}),
+  };
+  try {
+    const { data, response } = await client.GET('/api/v1/projects/{projectId}/evidence', {
+      params: {
+        path: { projectId },
+        ...(Object.keys(normalizedQuery).length > 0 ? { query: normalizedQuery } : {}),
+      },
+    });
     return classifyReadResponse(response.status, data);
   } catch {
     return { kind: 'error' };

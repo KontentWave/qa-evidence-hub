@@ -2,6 +2,7 @@ import { type DynamicModule, Module } from '@nestjs/common';
 import { AuthModule } from './auth/auth.module';
 import { ClientsModule } from './clients/clients.module';
 import type { ApiEnv } from './config/env.validation';
+import { EvidenceModule } from './evidence/evidence.module';
 import { HealthModule } from './health/health.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { ProjectsModule } from './projects/projects.module';
@@ -19,6 +20,7 @@ export class AppModule {
         ClientsModule,
         ProjectsModule,
         SessionsModule,
+        EvidenceModule.register(env),
       ],
     };
   }
