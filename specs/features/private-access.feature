@@ -16,6 +16,7 @@ Feature: Keep the personal workspace private
       | finding page       |
       | project report     |
 
+  @P1-05
   Scenario: Block a direct evidence download without login
     Given I am not signed in
     When I request a valid private evidence download URL

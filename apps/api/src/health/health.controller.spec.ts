@@ -42,6 +42,11 @@ describe('HealthController', () => {
         DATABASE_URL: 'postgresql://qaeh:synthetic@localhost:5432/qaeh',
         TRUST_PROXY: 'nginx',
         APP_ORIGIN: 'https://hub.synthetic.invalid',
+        EVIDENCE_STORAGE_PROVIDER: 'r2',
+        R2_ENDPOINT: 'https://synthetic-account.eu.r2.cloudflarestorage.com',
+        R2_BUCKET: 'qaeh-synthetic-bucket',
+        R2_ACCESS_KEY_ID: 'synthetic',
+        R2_SECRET_ACCESS_KEY: 'synthetic',
       }),
     );
     await nestApp.init();

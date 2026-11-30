@@ -1,7 +1,10 @@
+import { CaptureEvidenceForm } from '../../../../../../../src/components/capture-evidence-form';
+import { EvidenceList } from '../../../../../../../src/components/evidence-list';
 import { WorkspaceHeader } from '../../../../../../../src/components/workspace-header';
 import {
   fetchClientDetailForOwner,
   fetchClientProjectDetailForOwner,
+  fetchProjectEvidenceForOwner,
   fetchProjectSessionDetailForOwner,
   getRawSessionCookie,
   requireAuthenticatedOwner,
@@ -24,15 +27,17 @@ export default async function SessionDetailPage({ params }: SessionDetailPagePro
   const { clientId, projectId, sessionId } = await params;
   const rawToken = await getRawSessionCookie();
 
-  const [clientRes, projectRes, sessionRes] = await Promise.all([
+  const [clientRes, projectRes, sessionRes, evidenceRes] = await Promise.all([
     fetchClientDetailForOwner(clientId, rawToken),
     fetchClientProjectDetailForOwner(clientId, projectId, rawToken),
     fetchProjectSessionDetailForOwner(projectId, sessionId, rawToken),
+    fetchProjectEvidenceForOwner(projectId, rawToken, { sessionId }),
   ]);
 
   const client = unwrapSsrDataOrRedirect(clientRes);
   const project = unwrapSsrDataOrRedirect(projectRes);
   const session = unwrapSsrDataOrRedirect(sessionRes);
+  const evidencePage = unwrapSsrDataOrRedirect(evidenceRes);
 
   if (!client || !project || !session) {
     return (
@@ -136,6 +141,44 @@ export default async function SessionDetailPage({ params }: SessionDetailPagePro
             </dd>
           </div>
         </dl>
+      </section>
+
+      <section aria-labelledby="session-capture-evidence-heading" className="card no-print">
+        <h2 id="session-capture-evidence-heading">Capture screenshot in this session</h2>
+        {project.status === 'Active' ? (
+          <CaptureEvidenceForm
+            clientId={client.id}
+            defaultSessionId={session.id}
+            ownerTimezone={owner.timezone}
+            projectId={project.id}
+            projectName={project.name}
+            returnPath={`/clients/${client.id}/projects/${project.id}/sessions/${session.id}`}
+            sessions={[{ id: session.id, purpose: session.purpose }]}
+          />
+        ) : (
+          <p className="empty-state">
+            Parent project is archived and read-only. Existing Ready evidence remains viewable below.
+          </p>
+        )}
+      </section>
+
+      <section aria-labelledby="session-evidence-list-heading" className="card">
+        <h2 id="session-evidence-list-heading">Session screenshot evidence</h2>
+        {evidencePage === null ? (
+          <div className="status-banner status-banner--not-ready" role="alert">
+            <p className="status-heading">Unable to load session evidence</p>
+            <p className="status-detail">
+              The internal API service did not respond. Reload to try again.
+            </p>
+          </div>
+        ) : (
+          <EvidenceList
+            items={evidencePage.items}
+            ownerTimezone={owner.timezone}
+            returnPath={`/clients/${client.id}/projects/${project.id}/sessions/${session.id}`}
+            sessionLabelsById={{ [session.id]: session.purpose }}
+          />
+        )}
       </section>
     </main>
   );

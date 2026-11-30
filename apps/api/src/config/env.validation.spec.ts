@@ -11,6 +11,11 @@ describe('validateApiEnv', () => {
     POSTGRES_MAX_CONNECTIONS: '30',
     DATABASE_STATEMENT_TIMEOUT_MS: '5000',
     TRUST_PROXY: 'nginx',
+    EVIDENCE_STORAGE_PROVIDER: 'r2',
+    R2_ENDPOINT: 'https://synthetic-account.eu.r2.cloudflarestorage.com',
+    R2_BUCKET: 'qaeh-synthetic-bucket',
+    R2_ACCESS_KEY_ID: 'synthetic',
+    R2_SECRET_ACCESS_KEY: 'synthetic',
   };
 
   it('parses valid API environment settings with bounded pool, exact origin, and explicit Nginx proxy trust', () => {
@@ -164,5 +169,53 @@ describe('validateApiEnv', () => {
       expect(caught).toBeInstanceOf(EnvValidationError);
       expect((caught as Error).message).toMatch(/AUTH_PASSWORD_SCRYPT_LN.*14.*16/);
     }
+  });
+
+  it('requires R2 config by default in production, blocks fake storage on non-loopback production origins, allows explicit loopback fake storage, and never echoes R2 secrets', () => {
+    expect(() =>
+      validateApiEnv({
+        ...validBaseEnv,
+        EVIDENCE_STORAGE_PROVIDER: undefined,
+        R2_SECRET_ACCESS_KEY: undefined,
+      }),
+    ).toThrow(/R2_SECRET_ACCESS_KEY/);
+
+    expect(() =>
+      validateApiEnv({
+        ...validBaseEnv,
+        EVIDENCE_STORAGE_PROVIDER: 'fake',
+      }),
+    ).toThrow(/EVIDENCE_STORAGE_PROVIDER="fake" is forbidden/);
+
+    const loopbackFake = validateApiEnv({
+      ...validBaseEnv,
+      APP_ORIGIN: 'http://127.0.0.1:8080',
+      EVIDENCE_STORAGE_PROVIDER: 'fake',
+      R2_ENDPOINT: undefined,
+      R2_BUCKET: undefined,
+      R2_ACCESS_KEY_ID: undefined,
+      R2_SECRET_ACCESS_KEY: undefined,
+    });
+    expect(loopbackFake.evidenceStorageProvider).toBe('fake');
+    expect(loopbackFake.r2Config).toBeNull();
+    expect(loopbackFake.evidenceMaxBytes).toBe(10_485_760);
+    expect(loopbackFake.evidenceMaxPixels).toBe(25_000_000);
+    expect(loopbackFake.evidenceQuotaBytes).toBe(1_073_741_824);
+    expect(loopbackFake.evidenceLeaseDurationMs).toBe(60_000);
+    expect(loopbackFake.evidenceLeaseHeartbeatMs).toBe(15_000);
+
+    const leakedEndpointCred = 'r2_url_secret_987654';
+    let caught: unknown;
+    try {
+      validateApiEnv({
+        ...validBaseEnv,
+        R2_ENDPOINT: `https://user:${leakedEndpointCred}@bad.r2.cloudflarestorage.com/path`,
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(EnvValidationError);
+    expect((caught as Error).message).not.toContain(leakedEndpointCred);
+    expect((caught as Error).message).not.toContain('bad.r2.cloudflarestorage.com');
   });
 });

@@ -1,0 +1,423 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import type { IncomingMessage } from 'node:http';
+import path from 'node:path';
+import { HttpStatus, PayloadTooLargeException } from '@nestjs/common';
+import Busboy from 'busboy';
+import {
+  EvidenceOperationException,
+  RequestValidationException,
+} from '../common/http-exception.filter';
+
+export const MAX_MULTIPART_ENVELOPE_BYTES = 65_536;
+const MAX_FIELD_COUNT = 16;
+const MAX_FIELD_VALUE_BYTES = 32_768;
+const MAX_HEADER_PAIRS = 64;
+
+export interface ReceivedMultipartUpload {
+  readonly fields: ReadonlyMap<string, readonly string[]>;
+  readonly tempFilePath: string;
+  readonly originalFilename: string | null;
+  readonly declaredMimeType: string | null;
+  readonly byteSize: number;
+  cleanup(): Promise<void>;
+}
+
+export interface ReadMultipartOptions {
+  readonly allowedFields: ReadonlySet<string>;
+  readonly maxFileBytes: number;
+  readonly maxReservedBytes: number;
+}
+
+function stripAsciiControlChars(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code > 0x1f && code !== 0x7f) {
+      out += value[i];
+    }
+  }
+  return out;
+}
+
+function sanitizeOriginalFilename(rawFilename: string | undefined): string | null {
+  if (!rawFilename) {
+    return null;
+  }
+  const baseName = path.posix.basename(rawFilename.replace(/\\/g, '/')).trim();
+  const cleaned = stripAsciiControlChars(baseName);
+  if (!cleaned) {
+    return null;
+  }
+  return cleaned.slice(0, 255);
+}
+
+export class TempUploadManager {
+  private activeBytes = 0;
+
+  constructor(
+    private readonly tempDir: string,
+    private readonly maxTotalTempBytes: number,
+  ) {}
+
+  public get directoryPath(): string {
+    return this.tempDir;
+  }
+
+  public async ensurePrivateDir(): Promise<void> {
+    await fsPromises.mkdir(this.tempDir, { recursive: true, mode: 0o700 });
+    await fsPromises.chmod(this.tempDir, 0o700).catch(() => undefined);
+  }
+
+  public async cleanupOrphanedFiles(): Promise<number> {
+    await this.ensurePrivateDir();
+    const entries = await fsPromises.readdir(this.tempDir, { withFileTypes: true });
+    let removed = 0;
+    for (const entry of entries) {
+      if (!entry.isFile()) {
+        continue;
+      }
+      const target = path.join(this.tempDir, entry.name);
+      await fsPromises.rm(target, { force: true });
+      removed += 1;
+    }
+    this.activeBytes = 0;
+    return removed;
+  }
+
+  public tryIncrementActiveBytes(delta: number): boolean {
+    if (this.activeBytes + delta > this.maxTotalTempBytes) {
+      return false;
+    }
+    this.activeBytes += delta;
+    return true;
+  }
+
+  public releaseActiveBytes(delta: number): void {
+    this.activeBytes = Math.max(0, this.activeBytes - delta);
+  }
+}
+
+export async function readSingleFileMultipartRequest(
+  req: IncomingMessage,
+  tempManager: TempUploadManager,
+  options: ReadMultipartOptions,
+): Promise<ReceivedMultipartUpload> {
+  const contentType = req.headers['content-type'] ?? '';
+  if (!contentType.toLowerCase().startsWith('multipart/form-data')) {
+    req.resume();
+    throw new RequestValidationException([
+      {
+        field: 'file',
+        issues: ['Request must use multipart/form-data encoding.'],
+      },
+    ]);
+  }
+
+  await tempManager.ensurePrivateDir();
+
+  const tempFilePath = path.join(
+    tempManager.directoryPath,
+    `upload-${crypto.randomUUID()}.part`,
+  );
+
+  const fields = new Map<string, string[]>();
+  let fileCount = 0;
+  let originalFilename: string | null = null;
+  let declaredMimeType: string | null = null;
+  let bytesTrackedInTempManager = 0;
+  let fileBytesWritten = 0;
+  let cleanedUp = false;
+  let writeStream: fs.WriteStream | null = null;
+  let writeDonePromise: Promise<void> | null = null;
+  let failureError: Error | null = null;
+
+  const cleanup = async (): Promise<void> => {
+    if (cleanedUp) {
+      return;
+    }
+    cleanedUp = true;
+    if (writeStream && !writeStream.destroyed) {
+      writeStream.destroy();
+    }
+    if (writeDonePromise) {
+      await writeDonePromise.catch(() => undefined);
+    }
+    await fsPromises.rm(tempFilePath, { force: true }).catch(() => undefined);
+    if (bytesTrackedInTempManager > 0) {
+      tempManager.releaseActiveBytes(bytesTrackedInTempManager);
+      bytesTrackedInTempManager = 0;
+    }
+  };
+
+  const recordFailureOnce = (err: Error): void => {
+    if (!failureError) {
+      failureError = err;
+    }
+  };
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const finishResolve = () => {
+      if (!settled) {
+        settled = true;
+        offListeners();
+        resolve();
+      }
+    };
+    const finishReject = (err: Error) => {
+      if (!settled) {
+        settled = true;
+        offListeners();
+        reject(err);
+      }
+    };
+
+    const busboy = Busboy({
+      headers: req.headers,
+      limits: {
+        files: 2,
+        fields: MAX_FIELD_COUNT,
+        fieldSize: MAX_FIELD_VALUE_BYTES,
+        headerPairs: MAX_HEADER_PAIRS,
+        fileSize: options.maxFileBytes + 1,
+      },
+    });
+
+    const onRequestAborted = () => {
+      recordFailureOnce(new Error('Client disconnected during multipart upload.'));
+      req.unpipe(busboy);
+      busboy.destroy();
+      finishReject(failureError!);
+    };
+
+    const onRequestClose = () => {
+      if (!req.complete && !settled) {
+        onRequestAborted();
+      }
+    };
+
+    const offListeners = () => {
+      req.off('aborted', onRequestAborted);
+      req.off('close', onRequestClose);
+    };
+
+    req.on('aborted', onRequestAborted);
+    req.on('close', onRequestClose);
+
+    busboy.on('fieldsLimit', () => {
+      recordFailureOnce(
+        new RequestValidationException([
+          {
+            field: 'fields',
+            issues: ['Multipart form exceeded maximum permitted field count.'],
+          },
+        ]),
+      );
+    });
+
+    busboy.on('filesLimit', () => {
+      recordFailureOnce(
+        new RequestValidationException([
+          {
+            field: 'file',
+            issues: ['Only one file may be uploaded per submission.'],
+          },
+        ]),
+      );
+    });
+
+    busboy.on('field', (name: string, value: string, info) => {
+      if (info.nameTruncated || info.valueTruncated) {
+        recordFailureOnce(
+          new RequestValidationException([
+            {
+              field: name || 'field',
+              issues: ['Multipart field exceeded maximum permitted length.'],
+            },
+          ]),
+        );
+        return;
+      }
+      if (!options.allowedFields.has(name)) {
+        recordFailureOnce(
+          new RequestValidationException([
+            {
+              field: name,
+              issues: [`Property "${name}" is not permitted.`],
+            },
+          ]),
+        );
+        return;
+      }
+      const list = fields.get(name) ?? [];
+      list.push(value);
+      fields.set(name, list);
+    });
+
+    busboy.on('file', (fieldName: string, fileStream, info) => {
+      fileCount += 1;
+      if (fieldName !== 'file' || fileCount > 1 || failureError) {
+        if (fieldName !== 'file') {
+          recordFailureOnce(
+            new RequestValidationException([
+              {
+                field: fieldName,
+                issues: [`Property "${fieldName}" is not permitted.`],
+              },
+            ]),
+          );
+        } else if (fileCount > 1) {
+          recordFailureOnce(
+            new RequestValidationException([
+              {
+                field: 'file',
+                issues: ['Only one file may be uploaded per submission.'],
+              },
+            ]),
+          );
+        }
+        fileStream.resume();
+        return;
+      }
+
+      originalFilename = sanitizeOriginalFilename(info.filename);
+      declaredMimeType = info.mimeType ?? null;
+
+      const ws = fs.createWriteStream(tempFilePath, { flags: 'wx', mode: 0o600 });
+      writeStream = ws;
+      writeDonePromise = new Promise<void>((resWs, rejWs) => {
+        ws.on('finish', () => resWs());
+        ws.on('close', () => resWs());
+        ws.on('error', (err) => rejWs(err));
+      });
+
+      fileStream.on('limit', () => {
+        recordFailureOnce(new PayloadTooLargeException());
+        ws.end();
+        fileStream.resume();
+      });
+
+      fileStream.on('data', (chunk: Buffer) => {
+        if (failureError) {
+          return;
+        }
+        const nextSize = fileBytesWritten + chunk.length;
+        if (nextSize > options.maxFileBytes) {
+          recordFailureOnce(new PayloadTooLargeException());
+          ws.end();
+          fileStream.resume();
+          return;
+        }
+        if (nextSize > options.maxReservedBytes) {
+          recordFailureOnce(
+            new EvidenceOperationException({
+              status: HttpStatus.CONFLICT,
+              code: 'QUOTA_EXCEEDED',
+              message: 'Owner storage quota is insufficient for this upload.',
+            }),
+          );
+          ws.end();
+          fileStream.resume();
+          return;
+        }
+        if (!tempManager.tryIncrementActiveBytes(chunk.length)) {
+          recordFailureOnce(
+            new EvidenceOperationException({
+              status: HttpStatus.SERVICE_UNAVAILABLE,
+              code: 'TEMP_STORAGE_FULL',
+              message: 'Temporary upload workspace is currently full. Retry shortly.',
+            }),
+          );
+          ws.end();
+          fileStream.resume();
+          return;
+        }
+        bytesTrackedInTempManager += chunk.length;
+        fileBytesWritten = nextSize;
+        if (!ws.write(chunk)) {
+          fileStream.pause();
+          ws.once('drain', () => {
+            fileStream.resume();
+          });
+        }
+      });
+
+      fileStream.on('end', () => {
+        ws.end();
+      });
+
+      fileStream.on('error', () => {
+        recordFailureOnce(
+          new RequestValidationException([
+            {
+              field: 'file',
+              issues: ['Malformed multipart file stream.'],
+            },
+          ]),
+        );
+        ws.destroy();
+      });
+    });
+
+    busboy.on('error', () => {
+      recordFailureOnce(
+        new RequestValidationException([
+          {
+            field: 'file',
+            issues: ['Malformed multipart/form-data payload.'],
+          },
+        ]),
+      );
+      req.resume();
+      finishResolve();
+    });
+
+    busboy.on('close', () => {
+      finishResolve();
+    });
+
+    req.pipe(busboy);
+  }).catch(async (err: unknown) => {
+    await cleanup();
+    throw err;
+  });
+
+  if (writeDonePromise) {
+    try {
+      await writeDonePromise;
+    } catch {
+      await cleanup();
+      throw new EvidenceOperationException({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        code: 'TEMP_STORAGE_ERROR',
+        message: 'Unable to stage temporary upload bytes.',
+      });
+    }
+  }
+
+  if (failureError) {
+    await cleanup();
+    throw failureError;
+  }
+
+  if (fileCount !== 1) {
+    await cleanup();
+    throw new RequestValidationException([
+      {
+        field: 'file',
+        issues: ['Select exactly one screenshot image file to upload.'],
+      },
+    ]);
+  }
+
+  return {
+    fields,
+    tempFilePath,
+    originalFilename,
+    declaredMimeType,
+    byteSize: fileBytesWritten,
+    cleanup,
+  };
+}

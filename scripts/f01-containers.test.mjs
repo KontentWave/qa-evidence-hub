@@ -169,9 +169,11 @@ test(
     const savedInheritedAuthEnv = {
       AUTH_PASSWORD_SCRYPT_LN: process.env.AUTH_PASSWORD_SCRYPT_LN,
       AUTH_LOGIN_MAX_ATTEMPTS: process.env.AUTH_LOGIN_MAX_ATTEMPTS,
+      EVIDENCE_STORAGE_PROVIDER: process.env.EVIDENCE_STORAGE_PROVIDER,
     };
     delete process.env.AUTH_PASSWORD_SCRYPT_LN;
     delete process.env.AUTH_LOGIN_MAX_ATTEMPTS;
+    delete process.env.EVIDENCE_STORAGE_PROVIDER;
 
     let apiImageId = '';
     let webImageId = '';
@@ -181,6 +183,7 @@ test(
       const inherited = { ...process.env };
       delete inherited.AUTH_PASSWORD_SCRYPT_LN;
       delete inherited.AUTH_LOGIN_MAX_ATTEMPTS;
+      delete inherited.EVIDENCE_STORAGE_PROVIDER;
       return {
         ...inherited,
         COMPOSE_PROJECT_NAME: project,
@@ -194,6 +197,7 @@ test(
         NGINX_HTTP_PORT: String(nginxPort),
         APP_ORIGIN: currentAppOrigin,
         TRUST_PROXY: 'nginx',
+        EVIDENCE_STORAGE_PROVIDER: 'fake',
       };
     };
 
@@ -226,6 +230,11 @@ test(
         delete process.env.AUTH_LOGIN_MAX_ATTEMPTS;
       } else {
         process.env.AUTH_LOGIN_MAX_ATTEMPTS = savedInheritedAuthEnv.AUTH_LOGIN_MAX_ATTEMPTS;
+      }
+      if (savedInheritedAuthEnv.EVIDENCE_STORAGE_PROVIDER === undefined) {
+        delete process.env.EVIDENCE_STORAGE_PROVIDER;
+      } else {
+        process.env.EVIDENCE_STORAGE_PROVIDER = savedInheritedAuthEnv.EVIDENCE_STORAGE_PROVIDER;
       }
       await execFileAsync('docker', ['rm', '-f', probeContainerName]).catch(() => undefined);
       await execFileAsync('docker', ['rm', '-f', invalidLnContainerName]).catch(() => undefined);
@@ -426,6 +435,8 @@ test(
           '-e',
           'TRUST_PROXY=nginx',
           '-e',
+          'EVIDENCE_STORAGE_PROVIDER=fake',
+          '-e',
           `AUTH_PASSWORD_SCRYPT_LN=${rejectedLn}`,
           apiImageId,
           'node',
@@ -457,6 +468,7 @@ test(
       '    APP_ORIGIN: "http://127.0.0.1:8080",',
       '    DATABASE_URL: process.env.DATABASE_URL,',
       '    TRUST_PROXY: "nginx",',
+      '    EVIDENCE_STORAGE_PROVIDER: "fake",',
       '  };',
       '  const env16 = validateApiEnv({ ...baseRaw, AUTH_PASSWORD_SCRYPT_LN: "16" });',
       '  const app16 = await NestFactory.create(AppModule.register(env16), { logger: false });',
@@ -616,6 +628,234 @@ test(
     assert.match(rootHtml, /System status:\s*(?:<!-- -->)?Ready/);
     assert.ok(rootHtml.includes(ownerLogin));
 
+    // 6b. P1-05 through Nginx + production containers:
+    // - Worst-case accepted 25 MP (5000x5000) screenshot upload, byte-identical retrieval, and peak RSS measurement
+    // - /_next/image optimizer denial
+    // - Temp file cleanup after rejection, mid-upload TCP disconnect, and container restart
+    // - Operator reconcile-evidence.ts CLI inside non-root api container
+    const { createRequire } = await import('node:module');
+    const apiReq = createRequire(path.join(repoRoot, 'apps/api/package.json'));
+    const sharpLib = apiReq('sharp');
+    const worstCase25MpPng = await sharpLib({
+      create: {
+        width: 5000,
+        height: 5000,
+        channels: 4,
+        background: { r: 28, g: 92, b: 164, alpha: 1 },
+      },
+    })
+      .png({ compressionLevel: 6 })
+      .toBuffer();
+
+    const p105ClientRes = await fetch(`${baseOrigin}/api/v1/clients`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: baseOrigin,
+        cookie: `qaeh_session=${activeSessionToken}`,
+        'x-csrf-token': authCsrf,
+      },
+      body: JSON.stringify({ name: 'F01 Evidence Client' }),
+    });
+    assert.equal(p105ClientRes.status, 201);
+    const { id: p105ClientId } = await p105ClientRes.json();
+
+    const p105ProjectRes = await fetch(`${baseOrigin}/api/v1/clients/${p105ClientId}/projects`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: baseOrigin,
+        cookie: `qaeh_session=${activeSessionToken}`,
+        'x-csrf-token': authCsrf,
+      },
+      body: JSON.stringify({ name: 'F01 Evidence Project' }),
+    });
+    assert.equal(p105ProjectRes.status, 201);
+    const { id: p105ProjectId } = await p105ProjectRes.json();
+
+    const uploadForm = new FormData();
+    uploadForm.append('projectId', p105ProjectId);
+    uploadForm.append('title', 'Worst-case 25 MP screenshot');
+    uploadForm.append(
+      'file',
+      new Blob([worstCase25MpPng], { type: 'image/png' }),
+      'worst-case-25mp.png',
+    );
+    const upload25MpRes = await fetch(`${baseOrigin}/api/v1/evidence`, {
+      method: 'POST',
+      headers: {
+        origin: baseOrigin,
+        cookie: `qaeh_session=${activeSessionToken}`,
+        'x-csrf-token': authCsrf,
+      },
+      body: uploadForm,
+    });
+    assert.equal(upload25MpRes.status, 201);
+    const uploaded25Mp = await upload25MpRes.json();
+    assert.equal(uploaded25Mp.state, 'Ready');
+    assert.equal(uploaded25Mp.pixelWidth, 5000);
+    assert.equal(uploaded25Mp.pixelHeight, 5000);
+
+    // Measure VmRSS and VmHWM (peak RSS high-water mark) of PID 1 inside production api container after 25 MP decode.
+    const procStatusOut = await compose([
+      'exec',
+      '-T',
+      'api',
+      'node',
+      '-e',
+      'const s = require("node:fs").readFileSync("/proc/1/status","utf8"); const m = Object.fromEntries(s.split("\\n").filter(l=>/^(VmHWM|VmRSS):/.test(l)).map(l=>l.split(":\\t").map(x=>x.trim()))); process.stdout.write(JSON.stringify({ ...m, nodeRssBytes: process.memoryUsage().rss }));',
+    ]);
+    process.stdout.write(`[f01-metrics] worst_case_25mp_api_rss=${procStatusOut.stdout.trim()}\n`);
+    const parsedRss = JSON.parse(procStatusOut.stdout.trim());
+    assert.ok(parsedRss.VmHWM, 'Expected VmHWM peak RSS metric from /proc/1/status');
+
+    // Byte-identical authenticated retrieval with single private, no-store, no-transform header
+    const contentGetRes = await fetch(`${baseOrigin}/api/v1/evidence/${uploaded25Mp.id}/content`, {
+      headers: { cookie: `qaeh_session=${activeSessionToken}` },
+    });
+    assert.equal(contentGetRes.status, 200);
+    assert.equal(contentGetRes.headers.get('cache-control'), 'private, no-store, no-transform');
+    assert.equal(contentGetRes.headers.get('x-content-type-options'), 'nosniff');
+    const fetched25MpBytes = Buffer.from(await contentGetRes.arrayBuffer());
+    assert.equal(Buffer.compare(fetched25MpBytes, worstCase25MpPng), 0);
+
+    // /_next/image optimizer path is denied even while signed in!
+    const optimizerAuthedRes = await fetch(
+      `${baseOrigin}/_next/image?url=${encodeURIComponent(`/api/v1/evidence/${uploaded25Mp.id}/content`)}&w=640&q=75`,
+      { headers: { cookie: `qaeh_session=${activeSessionToken}` } },
+    );
+    assert.equal(optimizerAuthedRes.status, 404);
+    assert.equal(optimizerAuthedRes.headers.get('cache-control'), 'private, no-store, no-transform');
+    assert.equal(optimizerAuthedRes.headers.get('x-content-type-options'), 'nosniff');
+
+    // Temp cleanup after validation rejection
+    const badForm = new FormData();
+    badForm.append('projectId', p105ProjectId);
+    badForm.append('title', 'Corrupt PNG probe');
+    badForm.append(
+      'file',
+      new Blob([Buffer.from('not-a-valid-png-image')], { type: 'image/png' }),
+      'corrupt.png',
+    );
+    const badUploadRes = await fetch(`${baseOrigin}/api/v1/evidence`, {
+      method: 'POST',
+      headers: {
+        origin: baseOrigin,
+        cookie: `qaeh_session=${activeSessionToken}`,
+        'x-csrf-token': authCsrf,
+      },
+      body: badForm,
+    });
+    assert.equal(badUploadRes.status, 400);
+
+    const listApiTempFiles = async () => {
+      const out = await compose([
+        'exec',
+        '-T',
+        'api',
+        'node',
+        '-e',
+        'const fs=require("node:fs"); const p="/tmp/qaeh-evidence-tmp"; process.stdout.write(JSON.stringify(fs.existsSync(p)?fs.readdirSync(p):[]));',
+      ]);
+      return JSON.parse(out.stdout.trim());
+    };
+    assert.deepEqual(await listApiTempFiles(), [], 'Temp dir must be empty after rejected upload');
+
+    // Temp cleanup after mid-upload client TCP disconnect (unbuffered streaming through Nginx)
+    await new Promise((resolve, reject) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port: nginxPort }, () => {
+        const boundary = '----qaehDisconnectBoundary';
+        const partHeader = [
+          `--${boundary}`,
+          `Content-Disposition: form-data; name="projectId"`,
+          '',
+          p105ProjectId,
+          `--${boundary}`,
+          `Content-Disposition: form-data; name="title"`,
+          '',
+          'Disconnected mid-stream',
+          `--${boundary}`,
+          `Content-Disposition: form-data; name="file"; filename="partial.png"`,
+          'Content-Type: image/png',
+          '',
+          '',
+        ].join('\r\n');
+        const chunkPayload = Buffer.concat([
+          Buffer.from(partHeader, 'utf8'),
+          Buffer.alloc(16 * 1024, 0xaa),
+        ]);
+        const reqHeaders = [
+          'POST /api/v1/evidence HTTP/1.1',
+          `Host: 127.0.0.1:${nginxPort}`,
+          `Origin: ${baseOrigin}`,
+          `Cookie: qaeh_session=${activeSessionToken}`,
+          `X-CSRF-Token: ${authCsrf}`,
+          `Content-Type: multipart/form-data; boundary=${boundary}`,
+          'Transfer-Encoding: chunked',
+          '',
+          `${chunkPayload.length.toString(16)}\r\n`,
+        ].join('\r\n');
+        sock.write(reqHeaders);
+        sock.write(chunkPayload);
+        sock.write('\r\n');
+        setTimeout(() => {
+          sock.destroy();
+          resolve();
+        }, 150);
+      });
+      sock.on('error', reject);
+    });
+
+    // Wait briefly for Nginx -> API close propagation and cleanup
+    let cleanedAfterDisconnect = false;
+    for (let i = 0; i < 20; i += 1) {
+      const files = await listApiTempFiles();
+      if (files.length === 0) {
+        cleanedAfterDisconnect = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.equal(cleanedAfterDisconnect, true, 'Temp dir must be cleaned up after TCP disconnect');
+
+    // Temp cleanup on API container restart + reconcile-evidence.ts execution
+    await compose([
+      'exec',
+      '-T',
+      'api',
+      'node',
+      '-e',
+      'const fs=require("node:fs"); fs.mkdirSync("/tmp/qaeh-evidence-tmp",{recursive:true,mode:0o700}); fs.writeFileSync("/tmp/qaeh-evidence-tmp/orphan-crash.part","crash-bytes",{mode:0o600});',
+    ]);
+    assert.deepEqual(await listApiTempFiles(), ['orphan-crash.part']);
+
+    await compose(['restart', 'api']);
+    for (let i = 0; i < 30; i += 1) {
+      try {
+        const r = await fetch(`${baseOrigin}/api/v1/health/ready`);
+        if (r.status === 200) break;
+      } catch {
+        // wait for api restart
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    assert.deepEqual(
+      await listApiTempFiles(),
+      [],
+      'Temp dir must be cleaned up on API container restart',
+    );
+
+    const reconcileOut = await compose([
+      'exec',
+      '-T',
+      'api',
+      'node',
+      '/app/scripts/reconcile-evidence.ts',
+      '--json',
+    ]);
+    const reconcileJson = JSON.parse(reconcileOut.stdout.trim());
+    assert.equal(typeof reconcileJson.inspectedOperations, 'number');
+
     const logoutApiRes = await fetch(`${baseOrigin}/api/v1/auth/logout`, {
       method: 'POST',
       headers: {
@@ -636,6 +876,23 @@ test(
     });
     assert.ok(postLogoutReplay.status === 307 || postLogoutReplay.status === 302);
     assert.match(postLogoutReplay.headers.get('location') ?? '', /\/login$/);
+
+    // Post-logout image denial on both /api/v1/evidence/:id/content and /_next/image
+    const postLogoutEvidenceRes = await fetch(
+      `${baseOrigin}/api/v1/evidence/${uploaded25Mp.id}/content`,
+      { headers: { cookie: `qaeh_session=${activeSessionToken}` } },
+    );
+    assert.equal(postLogoutEvidenceRes.status, 401);
+    assert.equal(postLogoutEvidenceRes.headers.get('cache-control'), 'private, no-store, no-transform');
+    assert.equal(postLogoutEvidenceRes.headers.get('x-content-type-options'), 'nosniff');
+
+    const postLogoutOptimizerRes = await fetch(
+      `${baseOrigin}/_next/image?url=${encodeURIComponent(`/api/v1/evidence/${uploaded25Mp.id}/content`)}&w=640&q=75`,
+      { headers: { cookie: `qaeh_session=${activeSessionToken}` } },
+    );
+    assert.equal(postLogoutOptimizerRes.status, 404);
+    assert.equal(postLogoutOptimizerRes.headers.get('cache-control'), 'private, no-store, no-transform');
+    assert.equal(postLogoutOptimizerRes.headers.get('x-content-type-options'), 'nosniff');
 
     // Default 1 MiB body limit check on ordinary routes.
     const oversizedDefaultPayload = Buffer.alloc(1536 * 1024, 0x61);
@@ -717,7 +974,7 @@ test(
     ]);
     assert.equal(
       publicTablesOut.stdout.trim(),
-      '_prisma_migrations,auth_sessions,clients,owners,projects,test_sessions',
+      '_prisma_migrations,auth_sessions,clients,evidence,evidence_upload_attempts,evidence_upload_operations,owners,projects,test_sessions',
     );
 
     // 7b. Verify Secure cookie issuance and transport enforcement through Nginx with test-only HTTPS.
@@ -881,10 +1138,15 @@ test(
       delete clean.NGINX_HTTP_PORT;
       delete clean.APP_ORIGIN;
       delete clean.TRUST_PROXY;
+      delete clean.EVIDENCE_STORAGE_PROVIDER;
       return clean;
     };
 
-    const writeOperatorEnvFile = async (fileName, extraEntries = {}) => {
+    const writeOperatorEnvFile = async (
+      fileName,
+      extraEntries = {},
+      { includeFakeStorage = true } = {},
+    ) => {
       const lines = [
         `POSTGRES_USER=${pgUser}`,
         `POSTGRES_PASSWORD=${pgPassword}`,
@@ -896,6 +1158,7 @@ test(
         `NGINX_HTTP_PORT=${nginxPort}`,
         `APP_ORIGIN=${baseOrigin}`,
         'TRUST_PROXY=nginx',
+        ...(includeFakeStorage ? ['EVIDENCE_STORAGE_PROVIDER=fake'] : []),
         ...Object.entries(extraEntries).map(([key, value]) => `${key}=${value}`),
       ];
       const filePath = path.join(envTmpDir, fileName);
@@ -942,13 +1205,18 @@ test(
       assert.equal(ready, true, 'Expected /api/v1/health/ready to return 200 through Nginx');
     };
 
-    // With both keys omitted from .env, the rendered Compose service uses defaults 16 and 5.
-    const defaultOperatorEnvPath = await writeOperatorEnvFile('operator-defaults.env');
+    // With auth/storage keys omitted from .env, rendered Compose service defaults to scrypt 16, maxAttempts 5, and r2 storage.
+    const defaultOperatorEnvPath = await writeOperatorEnvFile(
+      'operator-defaults.env',
+      {},
+      { includeFakeStorage: false },
+    );
     const renderedDefaultConfig = JSON.parse(
       (await composeWithEnvFile(defaultOperatorEnvPath, ['config', '--format', 'json'])).stdout,
     );
     assert.equal(renderedDefaultConfig.services?.api?.environment?.AUTH_PASSWORD_SCRYPT_LN, '16');
     assert.equal(renderedDefaultConfig.services?.api?.environment?.AUTH_LOGIN_MAX_ATTEMPTS, '5');
+    assert.equal(renderedDefaultConfig.services?.api?.environment?.EVIDENCE_STORAGE_PROVIDER, 'r2');
 
     // With AUTH_PASSWORD_SCRYPT_LN=14, the API starts healthy and its validated runtime setting is 14.
     const scrypt14EnvPath = await writeOperatorEnvFile('operator-scrypt-14.env', {

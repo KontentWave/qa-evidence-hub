@@ -15,6 +15,8 @@ model Owner {
   createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt       DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
   sessions        AuthSession[]
+  evidence        Evidence[]
+  uploadOps       EvidenceUploadOperation[]
 
   @@map("owners")
 }
@@ -66,8 +68,10 @@ model Project {
   createdAt      DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt      DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  client   Client        @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  sessions TestSession[]
+  client    Client                    @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  sessions  TestSession[]
+  evidence  Evidence[]
+  uploadOps EvidenceUploadOperation[]
 
   @@index([clientId, createdAt(sort: Desc), id(sort: Desc)], map: "projects_client_id_created_at_id_idx")
   @@map("projects")
@@ -88,9 +92,137 @@ model TestSession {
   createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  project Project @relation(fields: [projectId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  project  Project    @relation(fields: [projectId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  evidence Evidence[]
 
   @@unique([projectId, id], map: "test_sessions_project_id_id_key")
   @@index([projectId, startedAt(sort: Desc), createdAt(sort: Desc), id(sort: Desc)], map: "test_sessions_project_id_started_at_idx")
   @@map("test_sessions")
+}
+
+enum EvidenceKind {
+  Screenshot
+  Image
+  Text
+  URL
+  File
+
+  @@map("evidence_kind")
+}
+
+enum EvidenceState {
+  Pending
+  Ready
+  Failed
+  DeletionPending
+  Deleted
+
+  @@map("evidence_state")
+}
+
+enum UploadOperationStatus {
+  PreReceipt
+  Pending
+  Failed
+  Completed
+  DeletionPending
+  Deleted
+
+  @@map("upload_operation_status")
+}
+
+enum UploadAttemptState {
+  InFlight
+  Committed
+  RejectedNoCommit
+  Uncertain
+
+  @@map("upload_attempt_state")
+}
+
+model Evidence {
+  id               String        @id @default(uuid()) @db.Uuid
+  projectId        String        @map("project_id") @db.Uuid
+  sessionId        String?       @map("session_id") @db.Uuid
+  kind             EvidenceKind
+  state            EvidenceState
+  title            String?       @db.VarChar(200)
+  description      String?       @db.Text
+  sourceLabel      String?       @map("source_label") @db.VarChar(200)
+  tags             String[]      @default([])
+  capturedAt       DateTime?     @map("captured_at") @db.Timestamptz(6)
+  sanitizedUrl     String?       @map("sanitized_url") @db.VarChar(2048)
+  pageTitle        String?       @map("page_title") @db.VarChar(200)
+  viewport         String?       @db.VarChar(200)
+  testedBrowser    String?       @map("tested_browser") @db.VarChar(200)
+  body             String?       @db.Text
+  storageKey       String?       @map("storage_key") @db.VarChar(255)
+  providerFileId   String?       @map("provider_file_id") @db.VarChar(255)
+  originalFilename String?       @map("original_filename") @db.VarChar(255)
+  mimeType         String?       @map("mime_type") @db.VarChar(100)
+  byteSize         Int?          @map("byte_size")
+  sha256           String?       @db.VarChar(64)
+  pixelWidth       Int?          @map("pixel_width")
+  pixelHeight      Int?          @map("pixel_height")
+  submittedAt      DateTime      @default(now()) @map("submitted_at") @db.Timestamptz(6)
+  createdBy        String        @map("created_by") @db.Uuid
+  deletedAt        DateTime?     @map("deleted_at") @db.Timestamptz(6)
+  updatedAt        DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  project         Project                  @relation(fields: [projectId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  session         TestSession?             @relation(fields: [projectId, sessionId], references: [projectId, id], onDelete: Restrict, onUpdate: Restrict)
+  creator         Owner                    @relation(fields: [createdBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  uploadOperation EvidenceUploadOperation?
+
+  @@unique([projectId, id], map: "evidence_project_id_id_key")
+  @@index([projectId, submittedAt(sort: Desc), id(sort: Desc)], map: "evidence_project_id_submitted_at_id_idx")
+  @@index([projectId, sessionId, submittedAt(sort: Desc), id(sort: Desc)], map: "evidence_project_id_session_id_submitted_at_idx")
+  @@index([createdBy, state], map: "evidence_created_by_state_idx")
+  @@map("evidence")
+}
+
+model EvidenceUploadOperation {
+  id                String                @id @default(uuid()) @db.Uuid
+  evidenceId        String?               @unique(map: "evidence_upload_operations_evidence_id_key") @map("evidence_id") @db.Uuid
+  ownerId           String                @map("owner_id") @db.Uuid
+  projectId         String?               @map("project_id") @db.Uuid
+  storageKey        String                @unique(map: "evidence_upload_operations_storage_key_key") @map("storage_key") @db.VarChar(255)
+  status            UploadOperationStatus
+  reservedBytes     BigInt                @map("reserved_bytes")
+  validatedMimeType String?               @map("validated_mime_type") @db.VarChar(100)
+  validatedByteSize Int?                  @map("validated_byte_size")
+  validatedSha256   String?               @map("validated_sha256") @db.VarChar(64)
+  currentGeneration Int                   @default(1) @map("current_generation")
+  leaseExpiresAt    DateTime?             @map("lease_expires_at") @db.Timestamptz(6)
+  canceledAt        DateTime?             @map("canceled_at") @db.Timestamptz(6)
+  completedAt       DateTime?             @map("completed_at") @db.Timestamptz(6)
+  deletedAt         DateTime?             @map("deleted_at") @db.Timestamptz(6)
+  createdAt         DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime              @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  evidence Evidence?               @relation(fields: [evidenceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  owner    Owner                   @relation(fields: [ownerId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  project  Project?                @relation(fields: [projectId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  attempts EvidenceUploadAttempt[]
+
+  @@index([ownerId, leaseExpiresAt], map: "evidence_upload_ops_owner_lease_idx")
+  @@index([ownerId, status], map: "evidence_upload_ops_owner_status_idx")
+  @@map("evidence_upload_operations")
+}
+
+model EvidenceUploadAttempt {
+  id          String             @id @default(uuid()) @db.Uuid
+  operationId String             @map("operation_id") @db.Uuid
+  generation  Int
+  state       UploadAttemptState
+  startedAt   DateTime           @default(now()) @map("started_at") @db.Timestamptz(6)
+  settledAt   DateTime?          @map("settled_at") @db.Timestamptz(6)
+  settleAfter DateTime           @map("settle_after") @db.Timestamptz(6)
+  failureCode String?            @map("failure_code") @db.VarChar(64)
+
+  operation EvidenceUploadOperation @relation(fields: [operationId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@unique([operationId, generation], map: "evidence_upload_attempts_operation_id_generation_key")
+  @@index([operationId, state], map: "evidence_upload_attempts_op_state_idx")
+  @@map("evidence_upload_attempts")
 }

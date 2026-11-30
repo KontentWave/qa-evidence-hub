@@ -279,7 +279,7 @@ async function truncateKnownTables(databaseUrl: string): Promise<void> {
       `SELECT table_name
        FROM information_schema.tables
        WHERE table_schema = 'public'
-         AND table_name IN ('test_sessions', 'projects', 'clients', 'auth_sessions', 'owners')`,
+         AND table_name IN ('evidence_upload_attempts', 'evidence_upload_operations', 'evidence', 'test_sessions', 'projects', 'clients', 'auth_sessions', 'owners')`,
     );
     const names = existing.rows.map((r) => `"${r.table_name}"`);
     if (names.length > 0) {
@@ -371,12 +371,19 @@ AfterAll(async function () {
   await app.close();
 });
 
-Given('I am signed in as the provisioned owner', async function (this: EngagementWorld) {
-  assert.ok(sharedRuntime);
-  const authed = await provisionAndSignInOwner(this, sharedRuntime);
-  this.cookies = authed.cookies;
-  this.csrfToken = authed.csrfToken;
-});
+Given(
+  'I am signed in as the provisioned owner',
+  async function (this: EngagementWorld & { signInForEvidence?: () => Promise<void> }) {
+    if (typeof this.signInForEvidence === 'function') {
+      await this.signInForEvidence();
+      return;
+    }
+    assert.ok(sharedRuntime);
+    const authed = await provisionAndSignInOwner(this, sharedRuntime);
+    this.cookies = authed.cookies;
+    this.csrfToken = authed.csrfToken;
+  },
+);
 
 When('I create client {string}', async function (this: EngagementWorld, clientName: string) {
   assert.ok(sharedRuntime && this.cookies && this.csrfToken);

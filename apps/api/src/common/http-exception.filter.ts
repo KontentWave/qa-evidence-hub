@@ -37,6 +37,24 @@ export class LoginThrottledException extends HttpException {
   }
 }
 
+export interface EvidenceOperationErrorOptions {
+  readonly status: HttpStatus;
+  readonly code: string;
+  readonly message: string;
+  readonly operationId?: string;
+  readonly evidenceId?: string;
+  readonly state?: string;
+}
+
+export class EvidenceOperationException extends HttpException {
+  public readonly details: EvidenceOperationErrorOptions;
+
+  constructor(options: EvidenceOperationErrorOptions) {
+    super(options.message, options.status);
+    this.details = options;
+  }
+}
+
 function mapStatusToErrorCode(status: number): { code: string; fallbackMessage: string } {
   switch (status) {
     case HttpStatus.BAD_REQUEST:
@@ -66,6 +84,11 @@ export class HttpExceptionFilter implements ExceptionFilter {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<Response>();
 
+    if (response.headersSent) {
+      response.destroy();
+      return;
+    }
+
     if (!response.getHeader('Cache-Control')) {
       response.setHeader('Cache-Control', 'no-store');
     }
@@ -82,6 +105,26 @@ export class HttpExceptionFilter implements ExceptionFilter {
         fieldErrors: exception.fieldErrors,
       };
       response.status(HttpStatus.BAD_REQUEST).json(body);
+      return;
+    }
+
+    if (exception instanceof EvidenceOperationException) {
+      const body: Record<string, unknown> = {
+        code: exception.details.code,
+        message: exception.details.message,
+      };
+      if (exception.details.operationId) {
+        body.operationId = exception.details.operationId;
+        response.setHeader('X-Upload-Operation-Id', exception.details.operationId);
+      }
+      if (exception.details.evidenceId) {
+        body.evidenceId = exception.details.evidenceId;
+        response.setHeader('X-Evidence-Id', exception.details.evidenceId);
+      }
+      if (exception.details.state) {
+        body.state = exception.details.state;
+      }
+      response.status(exception.getStatus()).json(body);
       return;
     }
 

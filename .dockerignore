@@ -34,5 +34,6 @@ test-results
 **/dist-bdd
 scripts/*
 !scripts/provision-owner.ts
+!scripts/reconcile-evidence.ts
 compose*.yaml
 infra

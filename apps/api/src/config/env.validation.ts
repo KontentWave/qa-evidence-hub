@@ -1,6 +1,17 @@
 import { isIP } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 
 export type NodeEnv = 'development' | 'test' | 'production';
+export type EvidenceStorageProviderKind = 'r2' | 'fake';
+
+export interface R2EnvConfig {
+  readonly endpoint: string;
+  readonly region: string;
+  readonly bucket: string;
+  readonly accessKeyId: string;
+  readonly secretAccessKey: string;
+}
 
 export interface DisabledTrustProxyConfig {
   readonly mode: 'disabled';
@@ -29,6 +40,20 @@ export interface ApiEnv {
   readonly loginBlockSeconds: number;
   readonly loginThrottleMaxKeys: number;
   readonly passwordScryptLn: number;
+  readonly evidenceStorageProvider: EvidenceStorageProviderKind;
+  readonly r2Config: R2EnvConfig | null;
+  readonly evidenceFakeStorageDir: string;
+  readonly evidenceTempDir: string;
+  readonly evidenceTempMaxBytes: number;
+  readonly evidenceMaxBytes: number;
+  readonly evidenceMaxPixels: number;
+  readonly evidenceQuotaBytes: number;
+  readonly evidenceMaxActiveUploadsPerOwner: number;
+  readonly evidenceLeaseDurationMs: number;
+  readonly evidenceLeaseHeartbeatMs: number;
+  readonly evidenceDecoderConcurrency: number;
+  readonly evidenceUncertainWriteSettleMs: number;
+  readonly evidenceDiscardAwaitInflightMs: number;
 }
 
 export const API_ENV = Symbol('API_ENV');
@@ -299,6 +324,139 @@ function parsePasswordScryptLn(raw: string | undefined, issues: string[]): numbe
   return parsed;
 }
 
+const BUCKET_NAME_REGEX = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+
+function hasAsciiControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasControlOrWhitespace(value: string): boolean {
+  return hasAsciiControlChar(value) || /\s/.test(value);
+}
+
+function isLoopbackAppOrigin(appOrigin: string): boolean {
+  if (!appOrigin) {
+    return false;
+  }
+  try {
+    const parsed = new URL(appOrigin);
+    return LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function parseDirectoryPath(
+  raw: string | undefined,
+  defaultDir: string,
+  envName: string,
+  issues: string[],
+): string {
+  const candidate = raw?.trim() || defaultDir;
+  if (candidate.includes('\u0000')) {
+    issues.push(`${envName} must not contain null bytes`);
+    return defaultDir;
+  }
+  return path.resolve(candidate);
+}
+
+function validateEvidenceStorageConfig(
+  rawEnv: Record<string, string | undefined>,
+  nodeEnv: NodeEnv,
+  appOrigin: string,
+  issues: string[],
+): { provider: EvidenceStorageProviderKind; r2Config: R2EnvConfig | null } {
+  const rawProvider = rawEnv.EVIDENCE_STORAGE_PROVIDER?.trim().toLowerCase();
+  let provider: EvidenceStorageProviderKind;
+
+  if (!rawProvider) {
+    provider = nodeEnv === 'production' ? 'r2' : 'fake';
+  } else if (rawProvider === 'r2' || rawProvider === 'fake') {
+    provider = rawProvider;
+  } else {
+    issues.push('EVIDENCE_STORAGE_PROVIDER must be either "r2" or "fake"');
+    return { provider: 'r2', r2Config: null };
+  }
+
+  if (provider === 'fake') {
+    if (nodeEnv === 'production' && appOrigin && !isLoopbackAppOrigin(appOrigin)) {
+      issues.push(
+        'EVIDENCE_STORAGE_PROVIDER="fake" is forbidden for non-loopback production origins; configure private R2 storage',
+      );
+    }
+    return { provider: 'fake', r2Config: null };
+  }
+
+  const endpointRaw = rawEnv.R2_ENDPOINT?.trim() ?? '';
+  let normalizedEndpoint = '';
+  if (!endpointRaw) {
+    issues.push('R2_ENDPOINT is required when EVIDENCE_STORAGE_PROVIDER is "r2"');
+  } else {
+    try {
+      const parsed = new URL(endpointRaw);
+      const isAllowedHttpTest =
+        nodeEnv === 'test' &&
+        parsed.protocol === 'http:' &&
+        LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase());
+      if (parsed.protocol !== 'https:' && !isAllowedHttpTest) {
+        issues.push('R2_ENDPOINT must use https://');
+      } else if (
+        parsed.username ||
+        parsed.password ||
+        parsed.search ||
+        parsed.hash ||
+        (parsed.pathname !== '/' && parsed.pathname !== '') ||
+        endpointRaw.endsWith('/')
+      ) {
+        issues.push(
+          'R2_ENDPOINT must be a bare origin without credentials, path, trailing slash, query, or hash',
+        );
+      } else {
+        normalizedEndpoint = parsed.origin;
+      }
+    } catch {
+      issues.push('R2_ENDPOINT must be a valid HTTPS origin URL');
+    }
+  }
+
+  const bucket = rawEnv.R2_BUCKET?.trim() ?? '';
+  if (!bucket || !BUCKET_NAME_REGEX.test(bucket)) {
+    issues.push('R2_BUCKET must be a valid 3..63 character lowercase bucket identifier');
+  }
+
+  const region = rawEnv.R2_REGION?.trim() || 'auto';
+  if (region.length > 64 || hasControlOrWhitespace(region)) {
+    issues.push('R2_REGION must be 1..64 printable non-whitespace characters');
+  }
+
+  const accessKeyId = rawEnv.R2_ACCESS_KEY_ID?.trim() ?? '';
+  if (!accessKeyId || hasControlOrWhitespace(accessKeyId)) {
+    issues.push('R2_ACCESS_KEY_ID is required when EVIDENCE_STORAGE_PROVIDER is "r2"');
+  }
+
+  const secretAccessKey = rawEnv.R2_SECRET_ACCESS_KEY?.trim() ?? '';
+  if (!secretAccessKey || hasAsciiControlChar(secretAccessKey)) {
+    issues.push('R2_SECRET_ACCESS_KEY is required when EVIDENCE_STORAGE_PROVIDER is "r2"');
+  }
+
+  return {
+    provider: 'r2',
+    r2Config: {
+      endpoint: normalizedEndpoint,
+      region,
+      bucket,
+      accessKeyId,
+      secretAccessKey,
+    },
+  };
+}
+
 export function validateApiEnv(rawEnv: Record<string, string | undefined>): ApiEnv {
   const issues: string[] = [];
 
@@ -388,6 +546,105 @@ export function validateApiEnv(rawEnv: Record<string, string | undefined>): ApiE
   );
   const passwordScryptLn = parsePasswordScryptLn(rawEnv.AUTH_PASSWORD_SCRYPT_LN, issues);
 
+  const storageConfig = validateEvidenceStorageConfig(rawEnv, nodeEnv, appOrigin, issues);
+  const evidenceFakeStorageDir = parseDirectoryPath(
+    rawEnv.EVIDENCE_FAKE_STORAGE_DIR,
+    path.join(os.tmpdir(), 'qaeh-fake-storage'),
+    'EVIDENCE_FAKE_STORAGE_DIR',
+    issues,
+  );
+  const evidenceTempDir = parseDirectoryPath(
+    rawEnv.EVIDENCE_TEMP_DIR,
+    path.join(os.tmpdir(), 'qaeh-evidence-tmp'),
+    'EVIDENCE_TEMP_DIR',
+    issues,
+  );
+  const evidenceMaxBytes = parseBoundedInt(
+    rawEnv.EVIDENCE_MAX_BYTES,
+    10_485_760,
+    'EVIDENCE_MAX_BYTES',
+    1024,
+    10_485_760,
+    issues,
+  );
+  const evidenceTempMaxBytes = parseBoundedInt(
+    rawEnv.EVIDENCE_TEMP_MAX_BYTES,
+    67_108_864,
+    'EVIDENCE_TEMP_MAX_BYTES',
+    10_485_760,
+    1_073_741_824,
+    issues,
+  );
+  const evidenceMaxPixels = parseBoundedInt(
+    rawEnv.EVIDENCE_MAX_PIXELS,
+    25_000_000,
+    'EVIDENCE_MAX_PIXELS',
+    1,
+    25_000_000,
+    issues,
+  );
+  const evidenceQuotaBytes = parseBoundedInt(
+    rawEnv.EVIDENCE_QUOTA_BYTES,
+    1_073_741_824,
+    'EVIDENCE_QUOTA_BYTES',
+    1024,
+    109_951_162_777_600,
+    issues,
+  );
+  const evidenceMaxActiveUploadsPerOwner = parseBoundedInt(
+    rawEnv.EVIDENCE_MAX_ACTIVE_UPLOADS_PER_OWNER,
+    1,
+    'EVIDENCE_MAX_ACTIVE_UPLOADS_PER_OWNER',
+    1,
+    10,
+    issues,
+  );
+  const evidenceLeaseDurationMs = parseBoundedInt(
+    rawEnv.EVIDENCE_LEASE_DURATION_MS,
+    60_000,
+    'EVIDENCE_LEASE_DURATION_MS',
+    200,
+    600_000,
+    issues,
+  );
+  const evidenceLeaseHeartbeatMs = parseBoundedInt(
+    rawEnv.EVIDENCE_LEASE_HEARTBEAT_MS,
+    15_000,
+    'EVIDENCE_LEASE_HEARTBEAT_MS',
+    50,
+    120_000,
+    issues,
+  );
+  if (evidenceLeaseHeartbeatMs >= evidenceLeaseDurationMs) {
+    issues.push(
+      `EVIDENCE_LEASE_HEARTBEAT_MS (${evidenceLeaseHeartbeatMs}) must be strictly below EVIDENCE_LEASE_DURATION_MS (${evidenceLeaseDurationMs})`,
+    );
+  }
+  const evidenceDecoderConcurrency = parseBoundedInt(
+    rawEnv.EVIDENCE_DECODER_CONCURRENCY,
+    2,
+    'EVIDENCE_DECODER_CONCURRENCY',
+    1,
+    8,
+    issues,
+  );
+  const evidenceUncertainWriteSettleMs = parseBoundedInt(
+    rawEnv.EVIDENCE_UNCERTAIN_WRITE_SETTLE_MS,
+    120_000,
+    'EVIDENCE_UNCERTAIN_WRITE_SETTLE_MS',
+    50,
+    3_600_000,
+    issues,
+  );
+  const evidenceDiscardAwaitInflightMs = parseBoundedInt(
+    rawEnv.EVIDENCE_DISCARD_AWAIT_INFLIGHT_MS,
+    250,
+    'EVIDENCE_DISCARD_AWAIT_INFLIGHT_MS',
+    0,
+    10_000,
+    issues,
+  );
+
   if (issues.length > 0) {
     throw new EnvValidationError(issues);
   }
@@ -407,5 +664,19 @@ export function validateApiEnv(rawEnv: Record<string, string | undefined>): ApiE
     loginBlockSeconds,
     loginThrottleMaxKeys,
     passwordScryptLn,
+    evidenceStorageProvider: storageConfig.provider,
+    r2Config: storageConfig.r2Config,
+    evidenceFakeStorageDir,
+    evidenceTempDir,
+    evidenceTempMaxBytes,
+    evidenceMaxBytes,
+    evidenceMaxPixels,
+    evidenceQuotaBytes,
+    evidenceMaxActiveUploadsPerOwner,
+    evidenceLeaseDurationMs,
+    evidenceLeaseHeartbeatMs,
+    evidenceDecoderConcurrency,
+    evidenceUncertainWriteSettleMs,
+    evidenceDiscardAwaitInflightMs,
   };
 }

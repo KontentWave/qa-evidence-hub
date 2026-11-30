@@ -660,6 +660,366 @@
           "sessions"
         ]
       }
+    },
+    "/api/v1/evidence": {
+      "post": {
+        "operationId": "uploadScreenshotEvidence",
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Session-bound anti-CSRF token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadScreenshotMultipartSchemaDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Screenshot evidence stored and finalized Ready",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvidenceDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation failed before provider upload"
+          },
+          "401": {
+            "description": "Authentication is required"
+          },
+          "403": {
+            "description": "Missing or invalid Origin or X-CSRF-Token"
+          },
+          "404": {
+            "description": "Target project or session was not found"
+          },
+          "409": {
+            "description": "Project archived, active upload lease occupied, quota exceeded, or integrity conflict"
+          },
+          "413": {
+            "description": "File exceeds the 10 MiB (10,485,760-byte) limit"
+          },
+          "503": {
+            "description": "Storage write or finalization failed; retry or discard using returned operationId"
+          }
+        },
+        "summary": "Capture and store a validated PNG or JPEG screenshot in an active project",
+        "tags": [
+          "evidence"
+        ]
+      }
+    },
+    "/api/v1/evidence/operations/{operationId}/retry": {
+      "post": {
+        "operationId": "retryScreenshotUpload",
+        "parameters": [
+          {
+            "name": "operationId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Session-bound anti-CSRF token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/RetryScreenshotMultipartSchemaDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Upload operation reconciled and finalized Ready",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvidenceDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid operation ID or invalid file submission"
+          },
+          "401": {
+            "description": "Authentication is required"
+          },
+          "403": {
+            "description": "Missing or invalid Origin or X-CSRF-Token"
+          },
+          "404": {
+            "description": "Upload operation was not found"
+          },
+          "409": {
+            "description": "Retried bytes do not match original operation, canceled operation, or quota/lease conflict"
+          },
+          "503": {
+            "description": "Storage provider remained unavailable"
+          }
+        },
+        "summary": "Retry an unfinished Pending or Failed upload operation with identical file bytes",
+        "tags": [
+          "evidence"
+        ]
+      }
+    },
+    "/api/v1/evidence/operations/{operationId}/discard": {
+      "post": {
+        "operationId": "discardEvidenceUpload",
+        "parameters": [
+          {
+            "name": "operationId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Session-bound anti-CSRF token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiscardEvidenceBodyDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Upload operation canceled and cleaned up (or retained DeletionPending while write settles)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscardEvidenceResponseDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid operation ID or undeclared fields"
+          },
+          "401": {
+            "description": "Authentication is required"
+          },
+          "403": {
+            "description": "Missing or invalid Origin or X-CSRF-Token"
+          },
+          "404": {
+            "description": "Upload operation was not found"
+          },
+          "409": {
+            "description": "Evidence is already Ready and requires explicit deletion flow"
+          }
+        },
+        "summary": "Cancel and discard a Pending or Failed upload operation idempotently",
+        "tags": [
+          "evidence"
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/evidence": {
+      "get": {
+        "operationId": "listProjectEvidence",
+        "parameters": [
+          {
+            "name": "projectId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "example": "22222222-3333-4444-8555-666666666666",
+              "type": "string"
+            }
+          },
+          {
+            "name": "sessionId",
+            "required": false,
+            "in": "query",
+            "description": "Optional test session filter within the project",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "required": false,
+            "in": "query",
+            "description": "Opaque microsecond keyset cursor returned by a previous page",
+            "schema": {
+              "maxLength": 256,
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "minimum": 1,
+              "maximum": 50,
+              "default": 50,
+              "type": "number"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Project evidence items",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvidenceListResponseDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid project ID, session ID, cursor, or limit"
+          },
+          "401": {
+            "description": "Authentication is required"
+          },
+          "404": {
+            "description": "Project was not found"
+          }
+        },
+        "summary": "List non-deleted evidence items in a project newest-first (50 per page)",
+        "tags": [
+          "evidence"
+        ]
+      }
+    },
+    "/api/v1/evidence/{evidenceId}": {
+      "get": {
+        "operationId": "getEvidence",
+        "parameters": [
+          {
+            "name": "evidenceId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Evidence metadata",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvidenceDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid evidence ID"
+          },
+          "401": {
+            "description": "Authentication is required"
+          },
+          "404": {
+            "description": "Evidence item was not found or deleted"
+          }
+        },
+        "summary": "Get evidence metadata record by ID",
+        "tags": [
+          "evidence"
+        ]
+      }
+    },
+    "/api/v1/evidence/{evidenceId}/content": {
+      "get": {
+        "operationId": "getEvidenceContent",
+        "parameters": [
+          {
+            "name": "evidenceId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Exact submitted screenshot bytes",
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid evidence ID"
+          },
+          "401": {
+            "description": "Authentication is required"
+          },
+          "404": {
+            "description": "Ready evidence content was not found"
+          }
+        },
+        "summary": "Stream authenticated Ready screenshot bytes privately without caching",
+        "tags": [
+          "evidence"
+        ]
+      }
     }
   },
   "info": {
@@ -1162,6 +1522,288 @@
             "nullable": true,
             "description": "Opaque cursor for fetching older sessions, or null when no older sessions remain",
             "example": null
+          }
+        },
+        "required": [
+          "items",
+          "nextCursor"
+        ]
+      },
+      "UploadScreenshotMultipartSchemaDto": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "sessionId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 20000,
+            "nullable": true
+          },
+          "sourceLabel": {
+            "type": "string",
+            "maxLength": 200,
+            "nullable": true
+          },
+          "tags": {
+            "type": "string",
+            "description": "Optional comma-separated or JSON array of tags (up to 20 tags)",
+            "nullable": true
+          },
+          "capturedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "sourceUrl": {
+            "type": "string",
+            "maxLength": 2048,
+            "nullable": true
+          },
+          "urlMode": {
+            "type": "string",
+            "enum": [
+              "full_path",
+              "origin_only",
+              "omit"
+            ],
+            "nullable": true
+          },
+          "confirmedSanitizedUrl": {
+            "type": "string",
+            "maxLength": 2048,
+            "nullable": true
+          },
+          "pageTitle": {
+            "type": "string",
+            "maxLength": 200,
+            "nullable": true
+          },
+          "viewport": {
+            "type": "string",
+            "maxLength": 200,
+            "nullable": true
+          },
+          "testedBrowser": {
+            "type": "string",
+            "maxLength": 200,
+            "nullable": true
+          },
+          "file": {
+            "type": "string",
+            "format": "binary"
+          }
+        },
+        "required": [
+          "projectId",
+          "title",
+          "file"
+        ]
+      },
+      "EvidenceDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "operationId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true,
+            "description": "Upload operation ID for Pending, Failed, or DeletionPending items"
+          },
+          "projectId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "sessionId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "Screenshot",
+              "Image",
+              "Text",
+              "URL",
+              "File"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "Pending",
+              "Ready",
+              "Failed",
+              "DeletionPending",
+              "Deleted"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "description": {
+            "type": "string",
+            "nullable": true
+          },
+          "sourceLabel": {
+            "type": "string",
+            "nullable": true
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "capturedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "submittedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "sanitizedUrl": {
+            "type": "string",
+            "nullable": true
+          },
+          "pageTitle": {
+            "type": "string",
+            "nullable": true
+          },
+          "viewport": {
+            "type": "string",
+            "nullable": true
+          },
+          "testedBrowser": {
+            "type": "string",
+            "nullable": true
+          },
+          "mimeType": {
+            "type": "string",
+            "nullable": true
+          },
+          "byteSize": {
+            "type": "number",
+            "nullable": true
+          },
+          "sha256": {
+            "type": "string",
+            "nullable": true
+          },
+          "pixelWidth": {
+            "type": "number",
+            "nullable": true
+          },
+          "pixelHeight": {
+            "type": "number",
+            "nullable": true
+          },
+          "contentPath": {
+            "type": "string",
+            "nullable": true,
+            "description": "Same-origin private content endpoint when state is Ready"
+          }
+        },
+        "required": [
+          "id",
+          "operationId",
+          "projectId",
+          "sessionId",
+          "kind",
+          "state",
+          "title",
+          "description",
+          "sourceLabel",
+          "tags",
+          "capturedAt",
+          "submittedAt",
+          "sanitizedUrl",
+          "pageTitle",
+          "viewport",
+          "testedBrowser",
+          "mimeType",
+          "byteSize",
+          "sha256",
+          "pixelWidth",
+          "pixelHeight",
+          "contentPath"
+        ]
+      },
+      "RetryScreenshotMultipartSchemaDto": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "format": "binary"
+          }
+        },
+        "required": [
+          "file"
+        ]
+      },
+      "DiscardEvidenceBodyDto": {
+        "type": "object",
+        "properties": {}
+      },
+      "DiscardEvidenceResponseDto": {
+        "type": "object",
+        "properties": {
+          "operationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "evidenceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "DeletionPending",
+              "Deleted"
+            ]
+          },
+          "quotaReleased": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "operationId",
+          "evidenceId",
+          "state",
+          "quotaReleased"
+        ]
+      },
+      "EvidenceListResponseDto": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EvidenceDto"
+            }
+          },
+          "nextCursor": {
+            "type": "string",
+            "nullable": true,
+            "description": "Opaque cursor for older evidence items, or null on the final page"
           }
         },
         "required": [

@@ -9,6 +9,10 @@ const nextConfig = {
   outputFileTracingRoot: path.resolve(currentDir, '../../'),
   poweredByHeader: false,
   reactStrictMode: true,
+  images: {
+    unoptimized: true,
+    localPatterns: [],
+  },
   async headers() {
     return [
       {
