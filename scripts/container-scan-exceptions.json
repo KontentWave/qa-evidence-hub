@@ -131,6 +131,19 @@
       "expiresOn": "2026-12-28",
       "docRef": ".github/docs/runbook.md#4-dependency-and-container-vulnerability-policy",
       "rationale": "Official postgres:19-bookworm (Debian 12.15, including latest 2026-11-24 Docker Hub build) has not yet rebuilt against zstd 1.5.4+dfsg2-5+deb12u1 (CVE-2026-124851). PostgreSQL runs unexposed on internal:true data_net on synthetic data only and never invokes the zstd CLI on untrusted external input; remove once upstream postgres:19-bookworm ships 1.5.4+dfsg2-5+deb12u1."
+    },
+    {
+      "imageRole": "postgres",
+      "kind": "vulnerability",
+      "target": "/scan/postgres.tar (debian 12.15)",
+      "pkgName": "zlib1g",
+      "installedVersion": "1:1.2.13.dfsg-1",
+      "vulnerabilityIds": ["CVE-2026-85091"],
+      "reviewedAt": "2026-11-29",
+      "reviewedBy": "KontentWave",
+      "expiresOn": "2026-12-29",
+      "docRef": ".github/docs/runbook.md#4-dependency-and-container-vulnerability-policy",
+      "rationale": "Official postgres:19-bookworm (Debian 12.15, latest 2026-11-24 Docker Hub build) has not yet rebuilt against zlib1g 1:1.2.13.dfsg-1+deb12u1 (CVE-2026-85091). PostgreSQL runs unexposed on internal:true data_net on synthetic data only; remove once upstream postgres:19-bookworm ships 1:1.2.13.dfsg-1+deb12u1."
     }
   ]
 }
