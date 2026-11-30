@@ -92,7 +92,9 @@ describe('P1-05 Next.js screenshot capture, URL preview, recovery, discard, and 
     // Submitting before confirming sanitized URL focuses error summary
     fireEvent.click(screen.getByRole('button', { name: 'Upload screenshot' }));
     const errorSummary = await screen.findByRole('alert');
-    expect(document.activeElement).toBe(errorSummary);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(errorSummary);
+    });
     expect(errorSummary.textContent).toMatch(/Confirm the sanitized URL preview/i);
 
     // Confirm preview and submit
@@ -190,7 +192,9 @@ describe('P1-05 Next.js screenshot capture, URL preview, recovery, discard, and 
     fireEvent.click(screen.getByRole('button', { name: 'Upload screenshot' }));
 
     const alert1 = await screen.findByRole('alert');
-    expect(document.activeElement).toBe(alert1);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(alert1);
+    });
     // Safe inputs remain preserved while raw URL was cleared!
     expect((screen.getByLabelText('Screenshot title') as HTMLInputElement).value).toBe(
       'Preserved Screenshot Title',
