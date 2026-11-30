@@ -1,8 +1,8 @@
 # QA Evidence Hub — Operational & CI Governance Runbook
 
-- **Status:** Phase 1 Foundation (`F01`–`F02` accepted as of `v0.2.1` / `fbdaa55`), `P1-03` (`AC07` single-owner authentication, PostgreSQL session boundary, CSRF protection, and operator provisioning/reset CLI), and `P1-04` (`AC01` `@S1` engagement context and `AC07` project-page guard) active; `F03`–`F04` VPS provisioning, TLS, R2, deployment, backup, restore, rollback, and alerting procedures remain **planned for `P1-11`–`P1-12`**.
+- **Status:** Phase 1 Foundation (`F01`–`F02` accepted as of `v0.2.1` / `fbdaa55`), `P1-03` (`AC07` single-owner authentication, PostgreSQL session boundary, CSRF protection, and operator provisioning/reset CLI, accepted at `984ac57`), `P1-04` (`AC01` `@S1` engagement context and `AC07` project-page guard, accepted at `ab0f848`), and `P1-05` (`AC02` `@S1` screenshot evidence capture, recovery, quota & discard, `AC07` private retrieval, and `scripts/reconcile-evidence.ts`) active; `F03`–`F04` VPS provisioning, TLS, live R2 bucket contract checks, deployment, backup, restore, rollback, and alerting procedures remain **planned for `P1-11`–`P1-12`**.
 - **Real-data authorization:** **NOT AUTHORIZED.** Synthetic data only until `P1-11`–`P1-13` (`F03`–`F04` and section 8 Audit verdict) are completed and signed off by `@KontentWave`.
-- **Related documents:** [project_sheet.md](./project_sheet.md) · [ADR-001](./adr/001-next-nest-postgres-vps.md) · [ADR-015](./adr/015-phase1-delivery-profile.md)
+- **Related documents:** [project_sheet.md](./project_sheet.md) · [ADR-001](./adr/001-next-nest-postgres-vps.md) · [ADR-004](./adr/004-private-r2-evidence-storage.md) · [ADR-015](./adr/015-phase1-delivery-profile.md)
 
 ---
 
@@ -17,11 +17,11 @@ Prerequisites: Node.js `>=24.0.0` (`v24.21+` LTS), `pnpm@12.21.0` via Corepack (
 | Formatting & lint | `pnpm format:check && pnpm lint` | Enforces `.editorconfig` formatting and ESLint rules (including `apps/web` DB/storage import bans) |
 | Strict types & OpenAPI | `pnpm typecheck && pnpm openapi:check` | Verifies strict TypeScript across all workspaces + `e2e/` and zero drift in `packages/api-client` |
 | Unit & gate suites | `pnpm test` | Runs API/Web Vitest unit/contract tests plus digest, sync-sheet, format, workflow, coverage, license, and Cucumber-guard tests |
-| API service coverage | `pnpm test:coverage` | Runs V8 coverage and enforces `>= 80%` line and `>= 80%` branch coverage on implemented API auth/domain services (`apps/api/src/{auth,clients,projects,sessions}/**` active through `P1-04`) |
-| PostgreSQL integration | `pnpm test:integration` | Provisions disposable PostgreSQL (`scripts/test-db.sh`), runs `prisma migrate deploy`, and executes API DB, `auth-api`, and `engagement-context` integration suites |
-| Foundation, Auth & Engagement BDD | `pnpm test:bdd:foundation && pnpm test:bdd:auth && pnpm test:bdd:engagement` | Runs Cucumber.js `@foundation`, `@P1-03`, and `(@AC01 and @S1) or @P1-04` (`specs/features/{private-access,engagement-context}.feature`) scenarios against migrated PostgreSQL and fails if `0` scenarios execute |
-| `F01` + `P1-03` container suite | `node --test scripts/f01-containers.test.mjs` | Verifies non-root UID `1000`, internal-only DB/API/Web ports, operator CLI provisioning, anonymous `/` redirect, login/`Ready`/read-only SSR/logout, test-only HTTPS `Secure` cookie + HTTP downgrade rejection through Nginx, header overwrite/`413` caps, and volume survival |
-| Browser Nginx smoke | `pnpm test:e2e:foundation` | Boots production stack behind Nginx and verifies anonymous `/` -> `/login` redirect, keyboard error-summary focus, owner sign-in -> `System status: Ready`, and sign-out denial in headless Chromium |
+| API service coverage | `pnpm test:coverage` | Runs V8 coverage and enforces `>= 80%` line and `>= 80%` branch coverage on implemented API auth/domain services (`apps/api/src/{auth,clients,projects,sessions,evidence}/**` active through `P1-05`) |
+| PostgreSQL integration | `pnpm test:integration` | Provisions disposable PostgreSQL (`scripts/test-db.sh`), runs `prisma migrate deploy`, and executes API DB, `auth-api`, `engagement-context`, `evidence-upload-recovery`, and `storage-quota` integration suites |
+| Foundation, Auth, Engagement & Evidence BDD | `pnpm test:bdd:foundation && pnpm test:bdd:auth && pnpm test:bdd:engagement && pnpm test:bdd:evidence` | Runs Cucumber.js `@foundation`, `@P1-03`, `(@AC01 and @S1) or @P1-04`, and `(@AC02 and @S1) or @P1-05` (`specs/features/{private-access,engagement-context,evidence-upload}.feature`) scenarios against migrated PostgreSQL and fails if `0` scenarios execute |
+| `F01` + `P1-03`/`P1-05` container suite | `node --test scripts/f01-containers.test.mjs` | Verifies non-root UID `1000`, internal-only DB/API/Web ports, operator CLI provisioning & reconciliation, anonymous `/` redirect, login/`Ready`/read-only SSR/logout, worst-case `25 MP` upload/RSS + `/_next/image` denial + temp cleanup (rejection, disconnect, restart), test-only HTTPS `Secure` cookie + HTTP downgrade rejection through Nginx, header overwrite/`413` caps, and volume survival |
+| Browser Nginx smoke | `pnpm test:e2e:foundation` | Boots production stack behind Nginx and verifies anonymous `/` -> `/login` redirect, engagement creation/pagination, screenshot capture/paste-fallback/URL-preview/retry/discard, and post-logout `/api/v1/evidence/:id/content` + `/_next/image` denial in headless Chromium |
 | Security & license gates | `pnpm verify:security:secrets && pnpm verify:security:static && pnpm verify:security:deps && pnpm verify:security:containers && pnpm verify:licenses` | Runs Gitleaks, AST SAST + Trivy IaC config, `pnpm audit`, Trivy OCI image scan, and SPDX license enforcement |
 | Blocking fixture proof | `pnpm test:gates:blocking` | Exercises harmless negative fixtures proving every blocking gate exits non-zero on violations |
 
@@ -36,7 +36,7 @@ Enforced by `scripts/check-api-service-coverage.mjs` after `pnpm --filter @qa-ev
 - **Documented exclusions:**
   - Declarative NestJS wiring, transport contracts, and tests: `*.spec.ts`, `*.dto.ts`, `*.module.ts`, `*.controller.ts`, `*.port.ts`, and barrel `index.ts` files (controllers, DTO allowlists, and storage ports are verified through HTTP/Cucumber/PostgreSQL integration and contract suites rather than line-percentage gaming).
   - Foundation bootstrap/infrastructure plumbing outside auth/domain directories: `src/main.ts`, `src/app.module.ts`, `src/app.setup.ts`, `src/common/**`, `src/config/**`, `src/health/**`, `src/openapi/**`, and `src/prisma/**`.
-- **Active enforcement (`P1-03`+):** Beginning in `P1-03` (`apps/api/src/auth/**`) and extended in `P1-04` (`apps/api/src/{clients,projects,sessions}/**`), `scripts/check-api-service-coverage.mjs` enforces `>= 80%` line and `>= 80%` branch coverage per eligible file and in aggregate (`PASS` in `apps/api/coverage/service-coverage-gate.json` and the GitHub Actions job summary). Critical acceptance scenarios remain mandatory regardless of coverage percentage (`project_sheet.md` §6.0, §7).
+- **Active enforcement (`P1-03`+):** Beginning in `P1-03` (`apps/api/src/auth/**`), extended in `P1-04` (`apps/api/src/{clients,projects,sessions}/**`), and extended in `P1-05` (`apps/api/src/evidence/**`), `scripts/check-api-service-coverage.mjs` enforces `>= 80%` line and `>= 80%` branch coverage per eligible file and in aggregate (`PASS` in `apps/api/coverage/service-coverage-gate.json` and the GitHub Actions job summary). Critical acceptance scenarios remain mandatory regardless of coverage percentage (`project_sheet.md` §6.0, §7).
 
 ---
 
@@ -177,10 +177,65 @@ secret-tool lookup service qaeh-owner-rotated | docker compose exec -T api \
 
 ---
 
-## 7. Deferred Operational Sections (`P1-05`, `P1-11`–`P1-12` — Not Yet Implemented)
+## 7. Evidence Storage Configuration, Reconciliation, and Rollback (`P1-05`)
 
-The following production runbook sections remain **unimplemented** at the end of `P1-03` and must be delivered and rehearsed before any real client data enters the system:
+### API Storage and Quota Runtime Configuration
 
-- **`P1-05`:** Evidence upload reconciliation CLI (`scripts/reconcile-evidence.ts`).
-- **`P1-11` (`F03`):** Ansible VPS provisioning (`infra/ansible/site.yml`), Vault key custody, TLS renewal, host Compose secret-file rotation, and private Cloudflare R2 bucket configuration.
-- **`P1-12` (`F04`):** Digest-pinned VPS deployment (`scripts/deploy.sh`, `scripts/smoke.sh`), encrypted off-VPS backups (`scripts/backup.sh`), isolated restore and post-restore deletion cleanup (`scripts/restore.sh`), schema-compatible rollback (`scripts/rollback.sh`), resource limits, RTO/RPO targets, and external HTTPS/host alert thresholds.
+Configured on `apps/api` only (never forwarded to `apps/web` or `NEXT_PUBLIC_*`):
+
+| Variable | Default | Purpose & Validation Rules |
+| :---- | :---- | :---- |
+| `EVIDENCE_STORAGE_PROVIDER` | `r2` in `production`; `fake` in `development`/`test` | Selects private Cloudflare R2 Standard (`r2`) or explicit local/CI fake (`fake`). `fake` is rejected on non-loopback `production` origins. |
+| `R2_ENDPOINT` | *(required when `r2`)* | Bare `https://` R2 S3 origin (`https://<account-id>.eu.r2.cloudflarestorage.com`) without credentials, path, query, or trailing slash. |
+| `R2_BUCKET` | *(required when `r2`)* | Private Cloudflare R2 Standard bucket name (`3..63` lowercase chars; public `r2.dev` / custom-domain access must remain disabled). |
+| `R2_REGION` | `auto` | Cloudflare R2 S3 signing region. |
+| `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | *(required when `r2`)* | Bucket-scoped **Object Read & Write** S3 API token credentials (never account-admin keys; never echoed in startup errors or logs). |
+| `EVIDENCE_TEMP_DIR` | `/tmp/qaeh-evidence-tmp` | Private `0o700` staging directory for incoming `0o600` `.part` files; cleaned on success, rejection, disconnect, startup, and reconciliation. |
+| `EVIDENCE_TEMP_MAX_BYTES` | `67108864` (`64 MiB`) | Total concurrent staged byte ceiling in `EVIDENCE_TEMP_DIR`. |
+| `EVIDENCE_MAX_BYTES` | `10485760` (`10 MiB`) | Per-upload file byte ceiling. |
+| `EVIDENCE_MAX_PIXELS` | `25000000` (`25 MP`) | Full Sharp streaming pixel-decode ceiling (`limitInputPixels`, `sequentialRead: true`, `failOn: 'error'`, `sharp.cache(false)`). |
+| `EVIDENCE_QUOTA_BYTES` | `1073741824` (`1 GiB`) | Owner storage budget covering `Ready` bytes plus active/`DeletionPending`/unresolved `reserved_bytes`. |
+| `EVIDENCE_MAX_ACTIVE_UPLOADS_PER_OWNER` | `1` | Concurrent active upload lease cap per owner. |
+| `EVIDENCE_LEASE_DURATION_MS` / `EVIDENCE_LEASE_HEARTBEAT_MS` | `60000` / `15000` | PostgreSQL `CURRENT_TIMESTAMP` upload lease (`60s`) and renewal heartbeat (`15s`). |
+| `EVIDENCE_DECODER_CONCURRENCY` | `2` | Maximum concurrent Sharp decoders inside `apps/api`. |
+
+### Operator Upload Reconciliation (`scripts/reconcile-evidence.ts`)
+
+Unfinished `Pending`, `Failed`, or `DeletionPending` upload operations (for example after an upstream timeout, DB disconnect after `PUT`, crash/restart, or late `PUT` after cancellation) are reconciled through `EvidenceService.reconcileUnresolvedOperations` using `scripts/reconcile-evidence.ts` (bundled into `api` at `/app/scripts/reconcile-evidence.ts`):
+
+```bash
+# Dry-run inspection inside the running api container (zero mutations):
+docker compose exec -T api node /app/scripts/reconcile-evidence.ts --dry-run --json
+
+# Live reconciliation of all unresolved operations:
+docker compose exec -T api node /app/scripts/reconcile-evidence.ts --json
+
+# Reconcile one specific operation UUID:
+docker compose exec -T api node /app/scripts/reconcile-evidence.ts \
+  --operation-id 11111111-2222-4333-8444-555555555555 --json
+
+# Settle orphaned in-flight attempts immediately ONLY after confirming API upload writers are drained/restarted:
+docker compose exec -T api node /app/scripts/reconcile-evidence.ts \
+  --force-settle-orphaned --json
+```
+
+Reconciliation outcomes (sanitized counts and operation UUIDs only — never raw URLs, filenames, or credentials):
+- **`finalizedReady`:** Located existing object at `evidence/<operationId>` with matching `x-amz-meta-sha256` and `ContentLength`, finalized `evidence.state = 'Ready'`, and converted `reserved_bytes` into `Ready` usage.
+- **`completedDeletions`:** Verified all tracked writes settled for a `DeletionPending` operation, confirmed object deletion (`locate === null`), erased metadata into a minimal `Deleted` tombstone, and released `reserved_bytes`.
+- **`releasedDormantFailed`:** Confirmed object absence after tracked attempts settled, marking `Failed` and releasing `reserved_bytes`.
+- **`integrityConflicts`:** Detected missing or mismatching stored object `sha256`/byte size; blocked `Ready`, retained `Failed` + `reserved_bytes` for explicit operator inspection/discard.
+- **`deferredUncertain`:** Retained reservation because an active DB lease or uncertain-write settlement window has not yet elapsed.
+
+### Schema Compatibility and Rollback Notes (`20261129000000_evidence_and_upload_operations`)
+
+- Migration `20261129000000_evidence_and_upload_operations` is **strictly additive**: it creates enums (`evidence_kind`, `evidence_state`, `upload_operation_status`, `upload_attempt_state`), tables (`evidence`, `evidence_upload_operations`, `evidence_upload_attempts`), indexes, and `enforce_upload_operation_immutability()` without altering or dropping any `P1-01`–`P1-04` column or constraint on `owners`, `auth_sessions`, `clients`, `projects`, or `test_sessions`.
+- **Application rollback before real data:** Reverting `api` and `web` images to the prior `P1-04` digest leaves the additive `evidence*` tables dormant without breaking `P1-03` auth or `P1-04` client/project/session queries, provided no `evidence` rows hold `ON DELETE RESTRICT` references to rows being deleted (and Phase 1 forbids destructive client/project/session deletion). Never run destructive `DROP TABLE` down-migrations on environments holding evidence; full backup/restore and post-restore `DeletionPending` cleanup procedures are delivered and rehearsed in `P1-12` (`F04`).
+
+---
+
+## 8. Deferred Operational Sections (`P1-11`–`P1-12` — Not Yet Implemented)
+
+The following production runbook sections remain **unimplemented** at the end of `P1-05` and must be delivered and rehearsed before any real client data enters the system:
+
+- **`P1-11` (`F03`):** Ansible VPS provisioning (`infra/ansible/site.yml`), Vault key custody, TLS renewal, host Compose secret-file rotation, and live private Cloudflare R2 bucket configuration & contract verification.
+- **`P1-12` (`F04`):** Digest-pinned VPS deployment (`scripts/deploy.sh`, `scripts/smoke.sh`), encrypted off-VPS backups (`scripts/backup.sh`), isolated restore and post-restore deletion cleanup (`scripts/restore.sh`), rehearsed rollback (`scripts/rollback.sh`), resource limits, RTO/RPO targets, and external HTTPS/host alert thresholds.
