@@ -13,10 +13,12 @@ import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/app.setup';
 import { validateApiEnv } from '../src/config/env.validation';
 import { EVIDENCE_STORAGE_PORT } from '../src/evidence/evidence-storage.port';
+import { EvidenceValidator } from '../src/evidence/evidence-validator';
 import { EvidenceService } from '../src/evidence/evidence.service';
 import { FakeEvidenceStorageAdapter } from '../src/evidence/fake-evidence-storage.adapter';
 import {
   StoragePreconditionFailedError,
+  StorageProviderRejectedError,
   StorageUncertainWriteError,
 } from '../src/evidence/r2-evidence-storage.adapter';
 
@@ -86,10 +88,9 @@ describe('evidence-upload-recovery integration (P1-05 AC02 & AC07)', () => {
   let validJpeg: Buffer;
   let alternatePng: Buffer;
 
-  async function bootApp(overrides: Record<string, string> = {}): Promise<void> {
-    if (app) {
-      await app.close();
-    }
+  async function createIsolatedApp(
+    overrides: Record<string, string> = {},
+  ): Promise<NestExpressApplication> {
     const env = validateApiEnv({
       NODE_ENV: 'test',
       DATABASE_URL: databaseUrl,
@@ -108,9 +109,17 @@ describe('evidence-upload-recovery integration (P1-05 AC02 & AC07)', () => {
       imports: [AppModule.register(env)],
     }).compile();
 
-    app = moduleRef.createNestApplication<NestExpressApplication>();
-    configureApp(app, env, { mountSwaggerUi: false });
-    await app.init();
+    const nextApp = moduleRef.createNestApplication<NestExpressApplication>();
+    configureApp(nextApp, env, { mountSwaggerUi: false });
+    await nextApp.init();
+    return nextApp;
+  }
+
+  async function bootApp(overrides: Record<string, string> = {}): Promise<void> {
+    if (app) {
+      await app.close();
+    }
+    app = await createIsolatedApp(overrides);
   }
 
   async function setupAuthenticatedProject(): Promise<{
@@ -736,5 +745,476 @@ describe('evidence-upload-recovery integration (P1-05 AC02 & AC07)', () => {
     expect(tombstoneRow.rows[0]?.title).toBeNull();
     expect(tombstoneRow.rows[0]?.sanitized_url).toBeNull();
     expect(tombstoneRow.rows[0]?.deleted_at).not.toBeNull();
+  });
+
+  it('retains DeletionPending and quota reservation across API restart and post-settle_after normal/forced reconciliation while object is absent, then cleans up late write without Ready resurrection', async () => {
+    await bootApp({
+      EVIDENCE_UNCERTAIN_WRITE_SETTLE_MS: '80',
+      EVIDENCE_DISCARD_AWAIT_INFLIGHT_MS: '20',
+    });
+
+    const { jar, csrfToken, ownerId, projectId } = await setupAuthenticatedProject();
+    const initialStorage = app.get<FakeEvidenceStorageAdapter>(EVIDENCE_STORAGE_PORT);
+    const outOfBandStorageWriter = new FakeEvidenceStorageAdapter({ storageDir: fakeStorageDir });
+
+    let notifyEnteredPut!: (captured: {
+      readonly key: string;
+      readonly bytes: Buffer;
+      readonly sha256: string;
+    }) => void;
+    const enteredPut = new Promise<{
+      readonly key: string;
+      readonly bytes: Buffer;
+      readonly sha256: string;
+    }>((resolve) => {
+      notifyEnteredPut = resolve;
+    });
+
+    let releaseHeldWrite!: () => void;
+    const gateHeldWrite = new Promise<void>((resolve) => {
+      releaseHeldWrite = resolve;
+    });
+
+    let notifyLateWriteCommitted!: () => void;
+    const lateWriteCommitted = new Promise<void>((resolve) => {
+      notifyLateWriteCommitted = resolve;
+    });
+
+    initialStorage.injectFault({
+      onPutOnce: async (key: string, bytes: Buffer, sha256: string) => {
+        notifyEnteredPut({ key, bytes, sha256 });
+        await gateHeldWrite;
+        await outOfBandStorageWriter.writeRawObjectForTest(key, bytes, {
+          sha256,
+          byteSize: bytes.length,
+        });
+        notifyLateWriteCommitted();
+      },
+    });
+
+    let restartedApp: NestExpressApplication | null = null;
+    let uploadPromise: Promise<request.Response | null> | null = null;
+
+    try {
+      uploadPromise = request(app.getHttpServer())
+        .post('/api/v1/evidence')
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .field('projectId', projectId)
+        .field('title', 'Held across restart and discarded')
+        .attach('file', validPng, { filename: 'held-restart.png', contentType: 'image/png' })
+        .then((res) => res)
+        .catch(() => null);
+
+      const held = await enteredPut;
+      const opId = held.key.replace(/^evidence\//, '');
+
+      const discardRes = await request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${opId}/discard`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .send({});
+      expect(discardRes.status).toBe(200);
+      expect(discardRes.body.state).toBe('DeletionPending');
+      expect(discardRes.body.quotaReleased).toBe(false);
+      const evidenceId = discardRes.body.evidenceId as string;
+
+      // Boot a fresh API instance with empty in-memory attempt tracking sharing the same DB & storage.
+      restartedApp = await createIsolatedApp({
+        EVIDENCE_UNCERTAIN_WRITE_SETTLE_MS: '80',
+        EVIDENCE_DISCARD_AWAIT_INFLIGHT_MS: '20',
+      });
+
+      const freshStorage = restartedApp.get<FakeEvidenceStorageAdapter>(EVIDENCE_STORAGE_PORT);
+      const freshService = restartedApp.get(EvidenceService);
+      const actor = {
+        ownerId,
+        sessionId: 'restart-reconcile-check',
+        loginIdentifier: OWNER_LOGIN,
+        timezone: 'Europe/Bratislava',
+      };
+
+      // Advance past settle_after in PostgreSQL while the storage write is still held and object is absent.
+      for (let i = 0; i < 40; i += 1) {
+        const check = await pgClient.query<{ elapsed: boolean }>(
+          'SELECT (CURRENT_TIMESTAMP >= "settle_after") AS elapsed FROM "evidence_upload_attempts" WHERE "operation_id" = $1;',
+          [opId],
+        );
+        if (check.rows[0]?.elapsed) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(await freshStorage.locate(held.key)).toBeNull();
+
+      // Both normal and --force-settle-orphaned reconciliation must retain DeletionPending and reservation!
+      const normalReconcile = await freshService.reconcileUnresolvedOperations(actor);
+      expect(normalReconcile.completedDeletions).toEqual([]);
+      expect(normalReconcile.deferredUncertain).toContain(opId);
+
+      const forcedCliOut = await runCli(
+        RECONCILE_SCRIPT,
+        ['--operation-id', opId, '--force-settle-orphaned', '--json'],
+        '',
+        {
+          DATABASE_URL: databaseUrl,
+          EVIDENCE_STORAGE_PROVIDER: 'fake',
+          EVIDENCE_FAKE_STORAGE_DIR: fakeStorageDir,
+          EVIDENCE_TEMP_DIR: tempUploadDir,
+        },
+      );
+      expect(forcedCliOut.code).toBe(0);
+      const forcedSummary = JSON.parse(forcedCliOut.stdout) as {
+        completedDeletions: string[];
+        deferredUncertain: string[];
+      };
+      expect(forcedSummary.completedDeletions).toEqual([]);
+      expect(forcedSummary.deferredUncertain).toContain(opId);
+
+      const snapWhileAbsent = await freshService.getOwnerQuotaSnapshot(actor);
+      expect(snapWhileAbsent.reservedBytes).toBe(validPng.length);
+      expect(snapWhileAbsent.usedBytes).toBe(0);
+
+      // Repeat discard on fresh API memory while object is still absent also keeps DeletionPending.
+      const discardStillUncertain = await request(restartedApp.getHttpServer())
+        .post(`/api/v1/evidence/operations/${opId}/discard`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .send({});
+      expect(discardStillUncertain.status).toBe(200);
+      expect(discardStillUncertain.body.state).toBe('DeletionPending');
+      expect(discardStillUncertain.body.quotaReleased).toBe(false);
+
+      // Let the late storage write finish committing to storage.
+      releaseHeldWrite();
+      await lateWriteCommitted;
+      const fencedUploadRes = await uploadPromise;
+      expect(fencedUploadRes?.status).toBe(409);
+
+      // Even if the original process crashed before marking the attempt Committed in DB, simulate
+      // an orphaned InFlight attempt with the committed object present in storage to verify storage-backed proof too.
+      await pgClient.query(
+        `UPDATE "evidence_upload_attempts"
+         SET "state" = 'InFlight', "settled_at" = NULL
+         WHERE "operation_id" = $1;`,
+        [opId],
+      );
+
+      // Verify screenshot never became Ready after late write landed.
+      const stateAfterLateCommit = await pgClient.query<{ state: string }>(
+        'SELECT "state"::text AS state FROM "evidence" WHERE "id" = $1;',
+        [evidenceId],
+      );
+      expect(stateAfterLateCommit.rows[0]?.state).toBe('DeletionPending');
+      expect(await freshStorage.locate(held.key)).not.toBeNull();
+
+      const deniedContentRes = await request(restartedApp.getHttpServer())
+        .get(`/api/v1/evidence/${evidenceId}/content`)
+        .set('Cookie', cookieHeader(jar));
+      expect(deniedContentRes.status).toBe(404);
+
+      // Reconciliation cleanup observes the committed single write, removes the object, and marks Deleted.
+      const cleanupSummary = await freshService.reconcileUnresolvedOperations(actor, {
+        operationId: opId,
+      });
+      expect(cleanupSummary.finalizedReady).toEqual([]);
+      expect(cleanupSummary.completedDeletions).toEqual([opId]);
+      expect(await freshStorage.locate(held.key)).toBeNull();
+
+      // Repeated discard yields Deleted with quota released once.
+      const repeatDiscard1 = await request(restartedApp.getHttpServer())
+        .post(`/api/v1/evidence/operations/${opId}/discard`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .send({});
+      expect(repeatDiscard1.status).toBe(200);
+      expect(repeatDiscard1.body.state).toBe('Deleted');
+      expect(repeatDiscard1.body.quotaReleased).toBe(true);
+
+      const repeatDiscard2 = await request(restartedApp.getHttpServer())
+        .post(`/api/v1/evidence/operations/${opId}/discard`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .send({});
+      expect(repeatDiscard2.status).toBe(200);
+      expect(repeatDiscard2.body.state).toBe('Deleted');
+      expect(repeatDiscard2.body.quotaReleased).toBe(true);
+
+      const finalSnap = await freshService.getOwnerQuotaSnapshot(actor);
+      expect(finalSnap.reservedBytes).toBe(0);
+      expect(finalSnap.usedBytes).toBe(0);
+    } finally {
+      releaseHeldWrite();
+      if (uploadPromise) {
+        await uploadPromise.catch(() => null);
+      }
+      if (restartedApp) {
+        await restartedApp.close();
+      }
+    }
+  });
+
+  it('keeps --dry-run CLI read-only across startup and execution while an active upload is staged and an expired PreReceipt row exists', async () => {
+    await bootApp();
+    const { jar, csrfToken, ownerId, projectId } = await setupAuthenticatedProject();
+    const fakeStorage = app.get<FakeEvidenceStorageAdapter>(EVIDENCE_STORAGE_PORT);
+    const validator = app.get(EvidenceValidator);
+
+    const origValidate = validator.validateScreenshotFile.bind(validator);
+    let notifyStaged!: (filePath: string) => void;
+    const stagedReached = new Promise<string>((resolve) => {
+      notifyStaged = resolve;
+    });
+    let releaseStagedUpload!: () => void;
+    const gateStagedUpload = new Promise<void>((resolve) => {
+      releaseStagedUpload = resolve;
+    });
+
+    let interceptOnce = true;
+    validator.validateScreenshotFile = async (filePath: string) => {
+      if (interceptOnce) {
+        interceptOnce = false;
+        notifyStaged(filePath);
+        await gateStagedUpload;
+      }
+      return origValidate(filePath);
+    };
+
+    let pausedUploadPromise: Promise<request.Response> | null = null;
+    try {
+      pausedUploadPromise = request(app.getHttpServer())
+        .post('/api/v1/evidence')
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .field('projectId', projectId)
+        .field('title', 'Paused while staged for dry-run')
+        .attach('file', validPng, { filename: 'staged.png', contentType: 'image/png' })
+        .then((res) => res);
+
+      const stagedFilePath = await stagedReached;
+      expect(Buffer.compare(await fs.readFile(stagedFilePath), validPng)).toBe(0);
+
+      const expiredPreReceiptId = crypto.randomUUID();
+      await pgClient.query(
+        `INSERT INTO "evidence_upload_operations" (
+           "id", "owner_id", "storage_key", "status", "reserved_bytes",
+           "current_generation", "lease_expires_at", "created_at", "updated_at"
+         ) VALUES (
+           $1::uuid, $2::uuid, $3, 'PreReceipt', 2048,
+           1, CURRENT_TIMESTAMP - interval '10 minutes', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+         );`,
+        [expiredPreReceiptId, ownerId, `evidence/${expiredPreReceiptId}`],
+      );
+
+      const preReceiptBefore = await pgClient.query<{ id: string }>(
+        `SELECT "id" FROM "evidence_upload_operations" WHERE "status" = 'PreReceipt' ORDER BY "created_at" ASC;`,
+      );
+      expect(preReceiptBefore.rows).toHaveLength(2);
+
+      // Run actual CLI with --dry-run --json in a separate process sharing tempUploadDir & DB.
+      const dryCli = await runCli(RECONCILE_SCRIPT, ['--dry-run', '--json'], '', {
+        DATABASE_URL: databaseUrl,
+        EVIDENCE_STORAGE_PROVIDER: 'fake',
+        EVIDENCE_FAKE_STORAGE_DIR: fakeStorageDir,
+        EVIDENCE_TEMP_DIR: tempUploadDir,
+      });
+      expect(dryCli.code).toBe(0);
+      const drySummary = JSON.parse(dryCli.stdout) as {
+        prunedPreReceiptCount: number;
+        cleanedTempFilesCount: number;
+      };
+      expect(drySummary.prunedPreReceiptCount).toBe(0);
+      expect(drySummary.cleanedTempFilesCount).toBe(0);
+
+      // Staged bytes and both PreReceipt rows must survive, and storage receives no writes or deletes.
+      expect(Buffer.compare(await fs.readFile(stagedFilePath), validPng)).toBe(0);
+      const preReceiptAfterDryRun = await pgClient.query<{ id: string }>(
+        `SELECT "id" FROM "evidence_upload_operations" WHERE "status" = 'PreReceipt' ORDER BY "created_at" ASC;`,
+      );
+      expect(preReceiptAfterDryRun.rows.map((r) => r.id)).toEqual(
+        preReceiptBefore.rows.map((r) => r.id),
+      );
+      expect(await fs.readdir(fakeStorageDir)).toEqual([]);
+      expect(fakeStorage.getStatsForTest().putCalls).toBe(0);
+      expect(fakeStorage.getStatsForTest().deleteCalls).toBe(0);
+
+      // Resume paused upload and verify it completes to Ready.
+      releaseStagedUpload();
+      const uploadRes = await pausedUploadPromise;
+      expect(uploadRes.status).toBe(201);
+      expect(uploadRes.body.state).toBe('Ready');
+    } finally {
+      releaseStagedUpload();
+      validator.validateScreenshotFile = origValidate;
+      if (pausedUploadPromise) {
+        await pausedUploadPromise.catch(() => null);
+      }
+    }
+  });
+
+  it('preserves newer retry lease and reservation when lease-expired earlier attempt reports failure', async () => {
+    await bootApp({
+      EVIDENCE_LEASE_DURATION_MS: '400',
+      EVIDENCE_LEASE_HEARTBEAT_MS: '100',
+    });
+
+    const { jar, csrfToken, ownerId, projectId } = await setupAuthenticatedProject();
+    const fakeStorage = app.get<FakeEvidenceStorageAdapter>(EVIDENCE_STORAGE_PORT);
+    const evidenceService = app.get(EvidenceService);
+
+    let notifyAttemptAInPut!: (key: string) => void;
+    const attemptAInPut = new Promise<string>((resolve) => {
+      notifyAttemptAInPut = resolve;
+    });
+    let releaseAttemptAFailure!: () => void;
+    const gateAttemptAFailure = new Promise<void>((resolve) => {
+      releaseAttemptAFailure = resolve;
+    });
+
+    let notifyAttemptBInPut!: () => void;
+    const attemptBInPut = new Promise<void>((resolve) => {
+      notifyAttemptBInPut = resolve;
+    });
+    let releaseAttemptBSuccess!: () => void;
+    const gateAttemptBSuccess = new Promise<void>((resolve) => {
+      releaseAttemptBSuccess = resolve;
+    });
+
+    let putAttemptNumber = 0;
+    const origPutOnce = fakeStorage.putOnce.bind(fakeStorage);
+    fakeStorage.putOnce = async (storageKey, byteStream, mimeType, checksum, options) => {
+      putAttemptNumber += 1;
+      if (putAttemptNumber === 1) {
+        for await (const _chunk of byteStream) {
+          // drain
+        }
+        notifyAttemptAInPut(storageKey);
+        await gateAttemptAFailure;
+        throw new StorageProviderRejectedError('Late provider failure from expired attempt A');
+      }
+      notifyAttemptBInPut();
+      await gateAttemptBSuccess;
+      return origPutOnce(storageKey, byteStream, mimeType, checksum, options);
+    };
+
+    let attemptAPromise: Promise<request.Response> | null = null;
+    let attemptBPromise: Promise<request.Response> | null = null;
+    try {
+      attemptAPromise = request(app.getHttpServer())
+        .post('/api/v1/evidence')
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .field('projectId', projectId)
+        .field('title', 'Retry survives stale failure')
+        .attach('file', validPng, { filename: 'retry-race.png', contentType: 'image/png' })
+        .then((res) => res);
+
+      const storageKey = await attemptAInPut;
+      const opId = storageKey.replace(/^evidence\//, '');
+
+      // Deterministically expire Attempt A's DB lease so heartbeat stops renewing and A loses its lease.
+      await pgClient.query(
+        'UPDATE "evidence_upload_operations" SET "lease_expires_at" = CURRENT_TIMESTAMP - interval \'1 second\' WHERE "id" = $1;',
+        [opId],
+      );
+
+      // Attempt B acquires generation 2 with a fresh live lease.
+      attemptBPromise = request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${opId}/retry`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .attach('file', validPng, { filename: 'retry-race.png', contentType: 'image/png' })
+        .then((res) => res);
+
+      await attemptBInPut;
+
+      // Stale Attempt A now reports failure while Attempt B owns generation 2.
+      releaseAttemptAFailure();
+      const attemptARes = await attemptAPromise;
+      expect(attemptARes.status).toBe(503);
+
+      // Attempt A recorded its own outcome, while B keeps its live lease, Pending state, and reservation!
+      const attemptsMidFlight = await pgClient.query<{ generation: number; state: string }>(
+        'SELECT "generation", "state"::text AS state FROM "evidence_upload_attempts" WHERE "operation_id" = $1 ORDER BY "generation" ASC;',
+        [opId],
+      );
+      expect(attemptsMidFlight.rows).toEqual([
+        { generation: 1, state: 'RejectedNoCommit' },
+        { generation: 2, state: 'InFlight' },
+      ]);
+
+      const opMidFlight = await pgClient.query<{
+        status: string;
+        current_generation: number;
+        lease_live: boolean;
+        reserved_bytes: string;
+        evidence_state: string;
+      }>(
+        `SELECT
+           op."status"::text AS status,
+           op."current_generation",
+           (op."lease_expires_at" IS NOT NULL AND op."lease_expires_at" > CURRENT_TIMESTAMP) AS lease_live,
+           op."reserved_bytes"::text AS reserved_bytes,
+           e."state"::text AS evidence_state
+         FROM "evidence_upload_operations" op
+         JOIN "evidence" e ON e."id" = op."evidence_id"
+         WHERE op."id" = $1;`,
+        [opId],
+      );
+      expect(opMidFlight.rows[0]).toEqual({
+        status: 'Pending',
+        current_generation: 2,
+        lease_live: true,
+        reserved_bytes: String(validPng.length),
+        evidence_state: 'Pending',
+      });
+
+      // Let Attempt B finish and finalize Ready.
+      releaseAttemptBSuccess();
+      const attemptBRes = await attemptBPromise;
+      expect(attemptBRes.status).toBe(200);
+      expect(attemptBRes.body.state).toBe('Ready');
+      expect(attemptBRes.body.byteSize).toBe(validPng.length);
+
+      const downloaded = await request(app.getHttpServer())
+        .get(`/api/v1/evidence/${attemptBRes.body.id}/content`)
+        .set('Cookie', cookieHeader(jar))
+        .buffer(true)
+        .parse((res, cb) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () => cb(null, Buffer.concat(chunks)));
+        });
+      expect(downloaded.status).toBe(200);
+      expect(Buffer.compare(downloaded.body as Buffer, validPng)).toBe(0);
+
+      const quotaAfterReady = await evidenceService.getOwnerQuotaSnapshot({
+        ownerId,
+        sessionId: 'retry-quota-check',
+        loginIdentifier: OWNER_LOGIN,
+        timezone: 'Europe/Bratislava',
+      });
+      expect(quotaAfterReady.activeUploads).toBe(0);
+      expect(quotaAfterReady.usedBytes).toBe(validPng.length);
+      expect(quotaAfterReady.reservedBytes).toBe(0);
+    } finally {
+      releaseAttemptAFailure();
+      releaseAttemptBSuccess();
+      fakeStorage.putOnce = origPutOnce;
+      if (attemptAPromise) {
+        await attemptAPromise.catch(() => null);
+      }
+      if (attemptBPromise) {
+        await attemptBPromise.catch(() => null);
+      }
+    }
   });
 });

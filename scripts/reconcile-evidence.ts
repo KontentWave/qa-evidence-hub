@@ -26,7 +26,7 @@ function formatUsage(): string {
     'Options:',
     '  --operation-id <uuid>     Reconcile a single upload operation UUID.',
     '  --dry-run                 Inspect unresolved operations without mutating DB or storage.',
-    '  --force-settle-orphaned   Settle orphaned attempts immediately when API writers are drained.',
+    '  --force-settle-orphaned   Inspect operations with orphaned DB leases immediately when API writers are drained.',
     '  --json                    Emit machine-readable sanitized JSON summary.',
   ].join('\n');
 }
@@ -98,7 +98,9 @@ async function executeReconcile(parsed: ParsedReconcileArgs): Promise<string> {
     };
   };
 
-  let distAppModule: { AppModule: { register: (env: unknown) => unknown } };
+  let distAppModule: {
+    AppModule: { register: (env: unknown, options?: { runStartupCleanup?: boolean }) => unknown };
+  };
   let distEnvValidation: { validateApiEnv: (raw: Record<string, string | undefined>) => unknown };
   let distPrisma: {
     PrismaService: unknown;
@@ -120,7 +122,7 @@ async function executeReconcile(parsed: ParsedReconcileArgs): Promise<string> {
 
   const env = distEnvValidation.validateApiEnv(process.env);
   const appContext = await NestFactory.createApplicationContext(
-    distAppModule.AppModule.register(env),
+    distAppModule.AppModule.register(env, { runStartupCleanup: false }),
     { logger: false },
   );
 
