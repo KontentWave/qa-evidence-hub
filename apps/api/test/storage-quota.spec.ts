@@ -101,10 +101,11 @@ describe('storage-quota integration (P1-05 AC02)', () => {
   let png4MiB: Buffer;
   let png3MiB: Buffer;
 
-  async function bootApp(quotaBytes: number, maxActiveUploads = 2): Promise<void> {
-    if (app) {
-      await app.close();
-    }
+  async function createIsolatedQuotaApp(
+    quotaBytes: number,
+    maxActiveUploads = 2,
+    extraEnv: Record<string, string> = {},
+  ): Promise<NestExpressApplication> {
     const env = validateApiEnv({
       NODE_ENV: 'test',
       DATABASE_URL: databaseUrl,
@@ -118,15 +119,28 @@ describe('storage-quota integration (P1-05 AC02)', () => {
       EVIDENCE_TEMP_DIR: tempUploadDir,
       EVIDENCE_QUOTA_BYTES: String(quotaBytes),
       EVIDENCE_MAX_ACTIVE_UPLOADS_PER_OWNER: String(maxActiveUploads),
+      ...extraEnv,
     });
 
     const moduleRef = await Test.createTestingModule({
       imports: [AppModule.register(env)],
     }).compile();
 
-    app = moduleRef.createNestApplication<NestExpressApplication>();
-    configureApp(app, env, { mountSwaggerUi: false });
-    await app.init();
+    const nextApp = moduleRef.createNestApplication<NestExpressApplication>();
+    configureApp(nextApp, env, { mountSwaggerUi: false });
+    await nextApp.init();
+    return nextApp;
+  }
+
+  async function bootApp(
+    quotaBytes: number,
+    maxActiveUploads = 2,
+    extraEnv: Record<string, string> = {},
+  ): Promise<void> {
+    if (app) {
+      await app.close();
+    }
+    app = await createIsolatedQuotaApp(quotaBytes, maxActiveUploads, extraEnv);
   }
 
   async function loginAndCreateProject(): Promise<{
@@ -342,5 +356,251 @@ describe('storage-quota integration (P1-05 AC02)', () => {
     expect(snapAfterUncertain.usedBytes).toBe(3 * 1024 * 1024);
     expect(snapAfterUncertain.reservedBytes).toBe(3 * 1024 * 1024);
     expect(snapAfterUncertain.usedBytes + snapAfterUncertain.reservedBytes).toBe(SIX_MIB);
+  });
+
+  it('retains DeletionPending quota across restart and forced reconcile until late write cleanup, releases reservation once on repeated discard, and counts retried upload once after stale failure', async () => {
+    const THREE_MIB = 3 * 1024 * 1024;
+    await bootApp(SIX_MIB, 1, {
+      EVIDENCE_UNCERTAIN_WRITE_SETTLE_MS: '80',
+      EVIDENCE_DISCARD_AWAIT_INFLIGHT_MS: '20',
+      EVIDENCE_LEASE_DURATION_MS: '400',
+      EVIDENCE_LEASE_HEARTBEAT_MS: '100',
+    });
+
+    const { jar, csrfToken, ownerId, projectId } = await loginAndCreateProject();
+    const actor = {
+      ownerId,
+      sessionId: 'quota-review-regressions',
+      loginIdentifier: OWNER_LOGIN,
+      timezone: 'Europe/Bratislava',
+    };
+
+    // Seed 3 MiB Ready screenshot so 3 MiB of the 6 MiB budget is already used.
+    const readyBaseline = await request(app.getHttpServer())
+      .post('/api/v1/evidence')
+      .set('Origin', APP_ORIGIN)
+      .set('Cookie', cookieHeader(jar))
+      .set('X-CSRF-Token', csrfToken)
+      .field('projectId', projectId)
+      .field('title', 'Baseline 3 MiB Ready')
+      .attach('file', png3MiB, { filename: 'base-3mib.png', contentType: 'image/png' });
+    expect(readyBaseline.status).toBe(201);
+
+    const initialStorage = app.get<FakeEvidenceStorageAdapter>(EVIDENCE_STORAGE_PORT);
+    const outOfBandWriter = new FakeEvidenceStorageAdapter({ storageDir: fakeStorageDir });
+
+    let notifyHeldPut!: (info: { key: string; bytes: Buffer; sha256: string }) => void;
+    const heldPutEntered = new Promise<{ key: string; bytes: Buffer; sha256: string }>((resolve) => {
+      notifyHeldPut = resolve;
+    });
+    let releaseHeldPut!: () => void;
+    const gateHeldPut = new Promise<void>((resolve) => {
+      releaseHeldPut = resolve;
+    });
+    let notifyHeldCommitted!: () => void;
+    const heldCommitted = new Promise<void>((resolve) => {
+      notifyHeldCommitted = resolve;
+    });
+
+    initialStorage.injectFault({
+      onPutOnce: async (key: string, bytes: Buffer, sha256: string) => {
+        notifyHeldPut({ key, bytes, sha256 });
+        await gateHeldPut;
+        await outOfBandWriter.writeRawObjectForTest(key, bytes, {
+          sha256,
+          byteSize: bytes.length,
+        });
+        notifyHeldCommitted();
+      },
+    });
+
+    let restartedApp: NestExpressApplication | null = null;
+    let heldUploadPromise: Promise<request.Response | null> | null = null;
+    try {
+      heldUploadPromise = request(app.getHttpServer())
+        .post('/api/v1/evidence')
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .field('projectId', projectId)
+        .field('title', 'Discarded 3 MiB held write')
+        .attach('file', png3MiB, { filename: 'held-3mib.png', contentType: 'image/png' })
+        .then((res) => res)
+        .catch(() => null);
+
+      const heldInfo = await heldPutEntered;
+      const heldOpId = heldInfo.key.replace(/^evidence\//, '');
+
+      const discardHeld = await request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${heldOpId}/discard`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .send({});
+      expect(discardHeld.status).toBe(200);
+      expect(discardHeld.body.state).toBe('DeletionPending');
+
+      // Fresh API memory sharing the same DB & storage while write remains held and object is absent.
+      restartedApp = await createIsolatedQuotaApp(SIX_MIB, 1, {
+        EVIDENCE_UNCERTAIN_WRITE_SETTLE_MS: '80',
+        EVIDENCE_DISCARD_AWAIT_INFLIGHT_MS: '20',
+        EVIDENCE_LEASE_DURATION_MS: '400',
+        EVIDENCE_LEASE_HEARTBEAT_MS: '100',
+      });
+
+      for (let i = 0; i < 40; i += 1) {
+        const check = await pgClient.query<{ elapsed: boolean }>(
+          'SELECT (CURRENT_TIMESTAMP >= "settle_after") AS elapsed FROM "evidence_upload_attempts" WHERE "operation_id" = $1;',
+          [heldOpId],
+        );
+        if (check.rows[0]?.elapsed) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+
+      const restartedService = restartedApp.get(EvidenceService);
+      const restartedStorage = restartedApp.get<FakeEvidenceStorageAdapter>(EVIDENCE_STORAGE_PORT);
+
+      await restartedService.reconcileUnresolvedOperations(actor);
+      await restartedService.reconcileUnresolvedOperations(actor, { forceSettleOrphaned: true });
+
+      // Reservation (3 MiB) + Ready (3 MiB) = 6 MiB full budget -> another 3 MiB upload must reject with 409!
+      const snapBeforeFinish = await restartedService.getOwnerQuotaSnapshot(actor);
+      expect(snapBeforeFinish.usedBytes).toBe(THREE_MIB);
+      expect(snapBeforeFinish.reservedBytes).toBe(THREE_MIB);
+
+      const blockedByHeldReservation = await request(restartedApp.getHttpServer())
+        .post('/api/v1/evidence')
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .field('projectId', projectId)
+        .field('title', 'Blocked while late write still unsettled')
+        .attach('file', png3MiB, { filename: 'blocked.png', contentType: 'image/png' });
+      expect(blockedByHeldReservation.status).toBe(409);
+
+      // Let late write finish, then settle and run concurrent + sequential repeated discards.
+      releaseHeldPut();
+      await heldCommitted;
+      await heldUploadPromise;
+
+      const [discardA, discardB] = await Promise.all([
+        request(restartedApp.getHttpServer())
+          .post(`/api/v1/evidence/operations/${heldOpId}/discard`)
+          .set('Origin', APP_ORIGIN)
+          .set('Cookie', cookieHeader(jar))
+          .set('X-CSRF-Token', csrfToken)
+          .send({}),
+        request(restartedApp.getHttpServer())
+          .post(`/api/v1/evidence/operations/${heldOpId}/discard`)
+          .set('Origin', APP_ORIGIN)
+          .set('Cookie', cookieHeader(jar))
+          .set('X-CSRF-Token', csrfToken)
+          .send({}),
+      ]);
+      expect(discardA.status).toBe(200);
+      expect(discardB.status).toBe(200);
+      expect(discardA.body.state).toBe('Deleted');
+      expect(discardB.body.state).toBe('Deleted');
+      expect(await restartedStorage.locate(heldInfo.key)).toBeNull();
+
+      const snapAfterCleanup = await restartedService.getOwnerQuotaSnapshot(actor);
+      expect(snapAfterCleanup.usedBytes).toBe(THREE_MIB);
+      expect(snapAfterCleanup.reservedBytes).toBe(0);
+
+      // 2. Attempt A (3 MiB) loses lease -> Retry B acquires gen 2 -> A fails -> B reaches Ready counted once (3 + 3 = 6 MiB).
+      let notifyGen1!: (key: string) => void;
+      const gen1Entered = new Promise<string>((resolve) => {
+        notifyGen1 = resolve;
+      });
+      let releaseGen1Fail!: () => void;
+      const gateGen1Fail = new Promise<void>((resolve) => {
+        releaseGen1Fail = resolve;
+      });
+      let notifyGen2!: () => void;
+      const gen2Entered = new Promise<void>((resolve) => {
+        notifyGen2 = resolve;
+      });
+      let releaseGen2Ok!: () => void;
+      const gateGen2Ok = new Promise<void>((resolve) => {
+        releaseGen2Ok = resolve;
+      });
+
+      let putSeq = 0;
+      const origPut = restartedStorage.putOnce.bind(restartedStorage);
+      restartedStorage.putOnce = async (storageKey, byteStream, mimeType, checksum, options) => {
+        putSeq += 1;
+        if (putSeq === 1) {
+          for await (const _chunk of byteStream) {
+            // drain
+          }
+          notifyGen1(storageKey);
+          await gateGen1Fail;
+          throw new StorageProviderRejectedError('Stale gen 1 failure');
+        }
+        notifyGen2();
+        await gateGen2Ok;
+        return origPut(storageKey, byteStream, mimeType, checksum, options);
+      };
+
+      let gen1Req: Promise<request.Response> | null = null;
+      let gen2Req: Promise<request.Response> | null = null;
+      try {
+        gen1Req = request(restartedApp.getHttpServer())
+          .post('/api/v1/evidence')
+          .set('Origin', APP_ORIGIN)
+          .set('Cookie', cookieHeader(jar))
+          .set('X-CSRF-Token', csrfToken)
+          .field('projectId', projectId)
+          .field('title', '3 MiB retry quota check')
+          .attach('file', png3MiB, { filename: 'retry-3mib.png', contentType: 'image/png' })
+          .then((res) => res);
+
+        const retryKey = await gen1Entered;
+        const retryOpId = retryKey.replace(/^evidence\//, '');
+
+        await pgClient.query(
+          'UPDATE "evidence_upload_operations" SET "lease_expires_at" = CURRENT_TIMESTAMP - interval \'1 second\' WHERE "id" = $1;',
+          [retryOpId],
+        );
+
+        gen2Req = request(restartedApp.getHttpServer())
+          .post(`/api/v1/evidence/operations/${retryOpId}/retry`)
+          .set('Origin', APP_ORIGIN)
+          .set('Cookie', cookieHeader(jar))
+          .set('X-CSRF-Token', csrfToken)
+          .attach('file', png3MiB, { filename: 'retry-3mib.png', contentType: 'image/png' })
+          .then((res) => res);
+
+        await gen2Entered;
+
+        releaseGen1Fail();
+        expect((await gen1Req).status).toBe(503);
+
+        const snapDuringGen2 = await restartedService.getOwnerQuotaSnapshot(actor);
+        expect(snapDuringGen2.activeUploads).toBe(1);
+        expect(snapDuringGen2.usedBytes).toBe(THREE_MIB);
+        expect(snapDuringGen2.reservedBytes).toBe(THREE_MIB);
+
+        releaseGen2Ok();
+        const gen2Res = await gen2Req;
+        expect(gen2Res.status).toBe(200);
+        expect(gen2Res.body.state).toBe('Ready');
+
+        const snapFinal = await restartedService.getOwnerQuotaSnapshot(actor);
+        expect(snapFinal.activeUploads).toBe(0);
+        expect(snapFinal.usedBytes).toBe(SIX_MIB);
+        expect(snapFinal.reservedBytes).toBe(0);
+      } finally {
+        releaseGen1Fail();
+        releaseGen2Ok();
+        restartedStorage.putOnce = origPut;
+        if (gen1Req) await gen1Req.catch(() => null);
+        if (gen2Req) await gen2Req.catch(() => null);
+      }
+    } finally {
+      releaseHeldPut();
+      if (heldUploadPromise) await heldUploadPromise.catch(() => null);
+      if (restartedApp) await restartedApp.close();
+    }
   });
 });

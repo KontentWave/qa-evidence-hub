@@ -3,6 +3,7 @@ import { AuthModule } from './auth/auth.module';
 import { ClientsModule } from './clients/clients.module';
 import type { ApiEnv } from './config/env.validation';
 import { EvidenceModule } from './evidence/evidence.module';
+import type { EvidenceModuleOptions } from './evidence/evidence.service';
 import { HealthModule } from './health/health.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { ProjectsModule } from './projects/projects.module';
@@ -10,7 +11,7 @@ import { SessionsModule } from './sessions/sessions.module';
 
 @Module({})
 export class AppModule {
-  public static register(env: ApiEnv): DynamicModule {
+  public static register(env: ApiEnv, options?: EvidenceModuleOptions): DynamicModule {
     return {
       module: AppModule,
       imports: [
@@ -20,7 +21,7 @@ export class AppModule {
         ClientsModule,
         ProjectsModule,
         SessionsModule,
-        EvidenceModule.register(env),
+        EvidenceModule.register(env, options),
       ],
     };
   }

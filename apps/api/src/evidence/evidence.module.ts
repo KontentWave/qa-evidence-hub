@@ -3,14 +3,18 @@ import { API_ENV, type ApiEnv } from '../config/env.validation';
 import { EVIDENCE_STORAGE_PORT } from './evidence-storage.port';
 import { EvidenceValidator } from './evidence-validator';
 import { EvidenceController } from './evidence.controller';
-import { EvidenceService } from './evidence.service';
+import {
+  EVIDENCE_MODULE_OPTIONS,
+  type EvidenceModuleOptions,
+  EvidenceService,
+} from './evidence.service';
 import { FakeEvidenceStorageAdapter } from './fake-evidence-storage.adapter';
 import { TempUploadManager } from './multipart-upload.reader';
 import { R2EvidenceStorageAdapter } from './r2-evidence-storage.adapter';
 
 @Module({})
 export class EvidenceModule {
-  public static register(env: ApiEnv): DynamicModule {
+  public static register(env: ApiEnv, options?: EvidenceModuleOptions): DynamicModule {
     return {
       module: EvidenceModule,
       controllers: [EvidenceController],
@@ -18,6 +22,12 @@ export class EvidenceModule {
         {
           provide: API_ENV,
           useValue: env,
+        },
+        {
+          provide: EVIDENCE_MODULE_OPTIONS,
+          useValue: {
+            runStartupCleanup: options?.runStartupCleanup ?? true,
+          } satisfies EvidenceModuleOptions,
         },
         {
           provide: EvidenceValidator,

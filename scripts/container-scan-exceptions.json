@@ -144,6 +144,71 @@
       "expiresOn": "2026-12-29",
       "docRef": ".github/docs/runbook.md#4-dependency-and-container-vulnerability-policy",
       "rationale": "Official postgres:19-bookworm (Debian 12.15, latest 2026-11-24 Docker Hub build) has not yet rebuilt against zlib1g 1:1.2.13.dfsg-1+deb12u1 (CVE-2026-85091). PostgreSQL runs unexposed on internal:true data_net on synthetic data only; remove once upstream postgres:19-bookworm ships 1:1.2.13.dfsg-1+deb12u1."
+    },
+    {
+      "imageRole": "nginx",
+      "kind": "vulnerability",
+      "target": "/scan/nginx.tar (alpine 3.24.4)",
+      "pkgName": "busybox",
+      "installedVersion": "1.37.0-r31",
+      "vulnerabilityIds": ["CVE-2026-140044"],
+      "reviewedAt": "2026-12-03",
+      "reviewedBy": "KontentWave",
+      "expiresOn": "2027-01-02",
+      "docRef": ".github/docs/runbook.md#4-dependency-and-container-vulnerability-policy",
+      "rationale": "Official nginx:1.31-alpine-slim (Alpine 3.24.4, latest 2026-11-23 Docker Hub build) has not yet rebuilt against busybox 1.37.0-r32 (CVE-2026-140044). Phase 1 runs on synthetic data only with no live VPS deployment; remove once upstream nginx:1.31-alpine-slim ships 1.37.0-r32."
+    },
+    {
+      "imageRole": "nginx",
+      "kind": "vulnerability",
+      "target": "/scan/nginx.tar (alpine 3.24.4)",
+      "pkgName": "busybox-binsh",
+      "installedVersion": "1.37.0-r31",
+      "vulnerabilityIds": ["CVE-2026-140044"],
+      "reviewedAt": "2026-12-03",
+      "reviewedBy": "KontentWave",
+      "expiresOn": "2027-01-02",
+      "docRef": ".github/docs/runbook.md#4-dependency-and-container-vulnerability-policy",
+      "rationale": "Official nginx:1.31-alpine-slim (Alpine 3.24.4, latest 2026-11-23 Docker Hub build) has not yet rebuilt against busybox-binsh 1.37.0-r32 (CVE-2026-140044). Phase 1 runs on synthetic data only with no live VPS deployment; remove once upstream nginx:1.31-alpine-slim ships 1.37.0-r32."
+    },
+    {
+      "imageRole": "nginx",
+      "kind": "vulnerability",
+      "target": "/scan/nginx.tar (alpine 3.24.4)",
+      "pkgName": "ssl_client",
+      "installedVersion": "1.37.0-r31",
+      "vulnerabilityIds": ["CVE-2026-140044"],
+      "reviewedAt": "2026-12-03",
+      "reviewedBy": "KontentWave",
+      "expiresOn": "2027-01-02",
+      "docRef": ".github/docs/runbook.md#4-dependency-and-container-vulnerability-policy",
+      "rationale": "Official nginx:1.31-alpine-slim (Alpine 3.24.4, latest 2026-11-23 Docker Hub build) has not yet rebuilt against ssl_client 1.37.0-r32 (CVE-2026-140044). Phase 1 runs on synthetic data only with no live VPS deployment; remove once upstream nginx:1.31-alpine-slim ships 1.37.0-r32."
+    },
+    {
+      "imageRole": "nginx",
+      "kind": "vulnerability",
+      "target": "/scan/nginx.tar (alpine 3.24.4)",
+      "pkgName": "libcrypto3",
+      "installedVersion": "3.5.9-r1",
+      "vulnerabilityIds": ["CVE-2026-107494", "CVE-2026-124709"],
+      "reviewedAt": "2026-12-03",
+      "reviewedBy": "KontentWave",
+      "expiresOn": "2027-01-02",
+      "docRef": ".github/docs/runbook.md#4-dependency-and-container-vulnerability-policy",
+      "rationale": "Official nginx:1.31-alpine-slim (Alpine 3.24.4, latest 2026-11-23 Docker Hub build) has not yet rebuilt against OpenSSL 3.5.10-r0 (CVE-2026-107494, CVE-2026-124709). Phase 1 runs on synthetic data only with no live VPS deployment; remove once upstream nginx:1.31-alpine-slim ships >=3.5.10-r0."
+    },
+    {
+      "imageRole": "nginx",
+      "kind": "vulnerability",
+      "target": "/scan/nginx.tar (alpine 3.24.4)",
+      "pkgName": "libssl3",
+      "installedVersion": "3.5.9-r1",
+      "vulnerabilityIds": ["CVE-2026-107494", "CVE-2026-124709"],
+      "reviewedAt": "2026-12-03",
+      "reviewedBy": "KontentWave",
+      "expiresOn": "2027-01-02",
+      "docRef": ".github/docs/runbook.md#4-dependency-and-container-vulnerability-policy",
+      "rationale": "Official nginx:1.31-alpine-slim (Alpine 3.24.4, latest 2026-11-23 Docker Hub build) has not yet rebuilt against OpenSSL 3.5.10-r0 (CVE-2026-107494, CVE-2026-124709). Phase 1 runs on synthetic data only with no live VPS deployment; remove once upstream nginx:1.31-alpine-slim ships >=3.5.10-r0."
     }
   ]
 }

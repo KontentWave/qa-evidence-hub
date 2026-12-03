@@ -75,6 +75,7 @@ Enforced by `scripts/security-scan.mjs` and `scripts/check-static-security.mjs`:
 3. **Workspace npm dependencies (`pnpm verify:security:deps`):** `pnpm audit --json` runs across **both production and dev dependencies** and blocks any unresolved `HIGH` or `CRITICAL` advisory (`scripts/dependency-exceptions.json` currently contains **`0` active exceptions**):
    - **`VG-P101-03` (`picomatch <=4.0.7`, `GHSA-fc5q-39xc-vjpf`) reconciliation (`2026-11-20`):** Officially **withdrawn** in the GitHub Advisory Database (`withdrawn_at: 2026-11-18T15:38:56Z`, `updated_at: 2026-11-19T16:07:41Z`). Confirmed `0` advisories on `picomatch`.
    - **`GHSA-7589-6fvf-x4pw` (`effect <=3.22.0`, High) remediation (`2026-11-20`):** Remediated via `pnpm-workspace.yaml` `overrides.effect: 3.22.5` (`>=3.22.1`), yielding `0` vulnerabilities across all 4 workspace projects.
+   - **`GHSA-ghv9-86vm-4v8m` (`cross-spawn >=7.0.0 <7.1.0`, Critical) remediation (`2026-12-03`):** Remediated via `pnpm-workspace.yaml` `overrides.cross-spawn: 7.1.0` (`>=7.1.0`), yielding `0` vulnerabilities across all 4 workspace projects.
    - **Future temporary exception rule:** `scripts/security-scan.mjs` rejects any exception in `scripts/dependency-exceptions.json` if the package is in `dependencies` (prod), if an upstream patched version exists, or if `expiresOn` has passed (maximum 30-day review horizon).
 4. **Container images (`pnpm verify:security:containers`):**
    - `apps/api` and `apps/web` production `runner` stages (`node:24.22.3-trixie-slim@sha256:4d00acb4...`) apply `apt-get upgrade -y` and strip unused global `/usr/local/lib/node_modules/{npm,corepack}` and `/opt/yarn*` CLI bundles. Trivy scans exported OCI tarballs (without mounting `docker.sock` into the scanner container) across **all four** stack images (`api`, `web`, `nginx`, `postgres`), running **both**:
@@ -82,7 +83,10 @@ Enforced by `scripts/security-scan.mjs` and `scripts/check-static-security.mjs`:
      - `--scanners vuln --pkg-types os --severity HIGH,CRITICAL --ignore-unfixed --format json` (blocking all fixable OS package vulnerabilities across every image).
    - **Dependabot baseline alignment (`.github/dependabot.yml`):** Weekly updates run across `npm` (grouped into lockstep `nestjs`, `prisma`, `next-and-react`, `vitest-and-testing`, and `lint-and-types` PRs), `github-actions`, `docker` (unified across `directories: ["/apps/api", "/apps/web"]` under `node-base`), and `docker-compose` (`compose-images`), with `version-update:semver-major` ignores on `node` (Dockerfiles), `@types/node`, `typescript`, and `prisma`/`@prisma/*` so Phase 1 stays aligned on Node.js 24 LTS, TypeScript `5.9.x`, and Prisma `7.x` while still receiving minor, patch, and security updates.
    - **Individually reviewed container scan exceptions (`scripts/container-scan-exceptions.json`):**
-     - `api`, `web`, and `nginx` (`nginx:1.31-alpine-slim@sha256:c293b287...`) carry **`0` exceptions** (`0` findings). (Upstream Debian `trixie` unfixed base advisories with `FixedVersion: ""` are tracked via `--ignore-unfixed` on `os` packages and weekly Dependabot `docker` updates.)
+     - `api` and `web` carry **`0` exceptions** (`0` findings). (Upstream Debian `trixie` unfixed base advisories with `FixedVersion: ""` are tracked via `--ignore-unfixed` on `os` packages and weekly Dependabot `docker` updates.)
+     - `nginx` (`nginx:1.31-alpine-slim@sha256:c293b287...`, Alpine `3.24.4`, `2026-11-23` latest upstream Docker Hub build) carries owner-approved 30-day (`2026-12-03` -> `2027-01-02`), target/package/version/CVE-pinned entries pending an upstream Docker Hub `nginx:1.31-alpine-slim` rebuild:
+       1. `/scan/nginx.tar (alpine 3.24.4)` (`busybox`, `busybox-binsh`, `ssl_client` `@ 1.37.0-r31`, `CVE-2026-140044`): upstream `nginx:1.31-alpine-slim` has not yet rebuilt against Alpine `1.37.0-r32`; Phase 1 runs on synthetic data only with no live VPS deployment, and these entries are to be removed as soon as upstream `nginx:1.31-alpine-slim` ships `1.37.0-r32`.
+       2. `/scan/nginx.tar (alpine 3.24.4)` (`libcrypto3`, `libssl3` `@ 3.5.9-r1`, `CVE-2026-107494`, `CVE-2026-124709`): upstream `nginx:1.31-alpine-slim` has not yet rebuilt against OpenSSL `3.5.10-r0`; Phase 1 runs on synthetic data only with no live VPS deployment, and these entries are to be removed as soon as upstream `nginx:1.31-alpine-slim` ships `>=3.5.10-r0`.
      - `postgres` (`postgres:19-bookworm@sha256:f8b82644...`) carries **only** target-, package/rule-, and expiry-bounded entries in `scripts/container-scan-exceptions.json` — any new CVE ID, binary/library target, secret path, or role mismatch fails closed:
        1. `usr/local/bin/gosu` (`stdlib@v1.24.6`, 27 individually listed Go stdlib CVE IDs, `expiresOn: 2027-02-19`): upstream `gosu` only executes local `setuid`/`setgid`/`execve` privilege drops at container startup on `internal: true` `data_net` and never invokes Go TLS/HTTP/mail/MIME/XML packages.
        2. `/etc/ssl/private/ssl-cert-snakeoil.key` (`RuleID: private-key`, `expiresOn: 2027-02-19`): stock Debian `ssl-cert` placeholder snakeoil key baked into official `debian:bookworm` / `postgres:19-bookworm` base layers, unused by our internal `data_net` PostgreSQL service.
@@ -190,7 +194,7 @@ Configured on `apps/api` only (never forwarded to `apps/web` or `NEXT_PUBLIC_*`)
 | `R2_BUCKET` | *(required when `r2`)* | Private Cloudflare R2 Standard bucket name (`3..63` lowercase chars; public `r2.dev` / custom-domain access must remain disabled). |
 | `R2_REGION` | `auto` | Cloudflare R2 S3 signing region. |
 | `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | *(required when `r2`)* | Bucket-scoped **Object Read & Write** S3 API token credentials (never account-admin keys; never echoed in startup errors or logs). |
-| `EVIDENCE_TEMP_DIR` | `/tmp/qaeh-evidence-tmp` | Private `0o700` staging directory for incoming `0o600` `.part` files; cleaned on success, rejection, disconnect, startup, and reconciliation. |
+| `EVIDENCE_TEMP_DIR` | `/tmp/qaeh-evidence-tmp` | Private `0o700` staging directory for incoming `0o600` `upload-<operationId>-<uuid>.part` files; cleaned on success, rejection, disconnect, API startup, and mutating reconciliation while protecting active DB-leased and in-process uploads. |
 | `EVIDENCE_TEMP_MAX_BYTES` | `67108864` (`64 MiB`) | Total concurrent staged byte ceiling in `EVIDENCE_TEMP_DIR`. |
 | `EVIDENCE_MAX_BYTES` | `10485760` (`10 MiB`) | Per-upload file byte ceiling. |
 | `EVIDENCE_MAX_PIXELS` | `25000000` (`25 MP`) | Full Sharp streaming pixel-decode ceiling (`limitInputPixels`, `sequentialRead: true`, `failOn: 'error'`, `sharp.cache(false)`). |
@@ -214,17 +218,33 @@ docker compose exec -T api node /app/scripts/reconcile-evidence.ts --json
 docker compose exec -T api node /app/scripts/reconcile-evidence.ts \
   --operation-id 11111111-2222-4333-8444-555555555555 --json
 
-# Settle orphaned in-flight attempts immediately ONLY after confirming API upload writers are drained/restarted:
+# Inspect operations with orphaned DB leases immediately ONLY after confirming API upload writers are drained/restarted:
 docker compose exec -T api node /app/scripts/reconcile-evidence.ts \
   --force-settle-orphaned --json
 ```
 
+#### Read-Only `--dry-run`, Active-Upload Protection, and Generation Fencing
+
+- **Read-only `--dry-run` lifecycle:** `scripts/reconcile-evidence.ts` boots `AppModule.register(env, { runStartupCleanup: false })` so `EvidenceService.onModuleInit` never deletes staged `.part` files or `PreReceipt` rows during CLI startup. With `--dry-run`, reconciliation executes strictly read-only SQL `SELECT` queries and `storage.locate` checks — performing zero database mutations, zero `storage.putOnce` or `storage.delete` calls, and zero filesystem modifications in `EVIDENCE_TEMP_DIR`.
+- **Active-upload protection on mutating runs:** On API server startup (`onModuleInit`) and mutating reconciliation (`--dry-run` omitted without `--operation-id`), `TempUploadManager.cleanupOrphanedFiles` removes genuinely abandoned `.part` files while preserving any staged `upload-<operationId>-<uuid>.part` file whose operation holds a live PostgreSQL lease (`lease_expires_at > CURRENT_TIMESTAMP`) or is registered in process memory.
+- **Generation-fenced failure and cleanup transactions:** Every failure and cleanup path (`markPreWriteRetryRejected`, `recordAttemptOutcomeAndDormantFail`, post-`PUT` finalization catch, `trySettleDeletionPendingOperation`, and `reconcileUnresolvedOperations`) locks `evidence_upload_operations` `FOR UPDATE` and verifies `current_generation` before mutating shared `evidence_upload_operations` or `evidence` rows. An expired/superseded attempt still records its own `evidence_upload_attempts` outcome (`RejectedNoCommit`, `Uncertain`, or `Committed`) without clearing a newer retry's live lease, `Pending` status, or quota reservation.
+
+#### Evidence Required Before Cleanup and Quota Release
+
+A client/server timeout (`settle_after` expiry), an API process restart (empty in-memory `localInflightAttempts`), `--force-settle-orphaned`, or an empty `HEAD` (`storage.locate(storageKey) === null` / `404`) **never** proves that an `InFlight` or `Uncertain` provider write will not commit later. Both `discard` and `reconcile-evidence.ts` (including `--force-settle-orphaned`) retain `DeletionPending` (or unresolved `Pending`/`Failed`) and `reserved_bytes` until positive settlement evidence exists:
+
+1. **Zero local in-process execution:** No local stream/attempt for the operation remains in `localInflightAttempts`.
+2. **Positive tracked-attempt settlement proof (one of):**
+   - **Writer-recorded terminal outcomes:** Zero rows in `evidence_upload_attempts` remain in `InFlight` or `Uncertain` (every tracked attempt recorded `RejectedNoCommit` before commit or `Committed` after its provider round-trip finished).
+   - **Single-attempt conditional-create storage proof:** Exactly one non-`RejectedNoCommit` attempt exists for the operation (`1` in `InFlight`/`Uncertain` and `0` in `Committed`) and `storage.locate(storageKey)` observes the object at `evidence/<operationId>`. Because `putOnce` issues a single conditional `PUT` (`If-None-Match: *`) to the operation's unique key, observing that object proves the sole tracked attempt has already committed at storage; `EvidenceService` persists `state = 'Committed'` on that attempt before deleting the object. (If multiple non-`RejectedNoCommit` attempts exist and at least one remains `InFlight` or `Uncertain` after a crash/timeout, `DeletionPending` and `reserved_bytes` stay held so a delayed second `If-None-Match: *` `PUT` cannot recreate the object after deletion.)
+3. **Confirmed object removal (`DeletionPending` -> `Deleted`):** `storage.delete(storageKey)` succeeds and a follow-up `storage.locate(storageKey)` returns `null` before erasing metadata into the `Deleted` tombstone and setting `reserved_bytes = 0`.
+
 Reconciliation outcomes (sanitized counts and operation UUIDs only — never raw URLs, filenames, or credentials):
 - **`finalizedReady`:** Located existing object at `evidence/<operationId>` with matching `x-amz-meta-sha256` and `ContentLength`, finalized `evidence.state = 'Ready'`, and converted `reserved_bytes` into `Ready` usage.
-- **`completedDeletions`:** Verified all tracked writes settled for a `DeletionPending` operation, confirmed object deletion (`locate === null`), erased metadata into a minimal `Deleted` tombstone, and released `reserved_bytes`.
-- **`releasedDormantFailed`:** Confirmed object absence after tracked attempts settled, marking `Failed` and releasing `reserved_bytes`.
+- **`completedDeletions`:** Verified positive tracked-write settlement for a `DeletionPending` operation, confirmed object deletion (`locate === null`), erased metadata into a minimal `Deleted` tombstone, and released `reserved_bytes`.
+- **`releasedDormantFailed`:** Confirmed object absence (`locate === null`) when zero tracked attempts remain `InFlight` or `Uncertain`, marking `Failed` and releasing `reserved_bytes`.
 - **`integrityConflicts`:** Detected missing or mismatching stored object `sha256`/byte size; blocked `Ready`, retained `Failed` + `reserved_bytes` for explicit operator inspection/discard.
-- **`deferredUncertain`:** Retained reservation because an active DB lease or uncertain-write settlement window has not yet elapsed.
+- **`deferredUncertain`:** Retained reservation because an active DB lease is held, a concurrent generation superseded the snapshot, or an `InFlight`/`Uncertain` write lacks positive settlement proof.
 
 ### Schema Compatibility and Rollback Notes (`20261129000000_evidence_and_upload_operations`)
 
