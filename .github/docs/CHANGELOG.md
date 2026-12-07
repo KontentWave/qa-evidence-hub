@@ -4,6 +4,17 @@ All notable changes to QA Evidence Hub are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-1.0 versions (`0.x.y`) reflect active Phase 1 development on synthetic data only; real client data remains unauthorized until `F03`–`F04` and the section 8 production audit verdict pass in `P1-13`.
 
+## [0.5.2] - 2026-12-07
+
+### Changed (Dependabot Grouping & Weekly Dependency/Image Bumps)
+
+- Added the `evidence-and-storage` lockstep group (`sharp`, `@aws-sdk/*`, `busboy`, `@types/busboy`) in `.github/dependabot.yml` alongside `nestjs`, `prisma`, `next-and-react`, `vitest-and-testing`, and `lint-and-types`, and updated `scripts/f01-containers.test.mjs` to assert exact runtime Node.js version parity with the `node:<semver>-trixie-slim@sha256:` `runner` pin in `apps/api/Dockerfile` (`^v24\.\d+\.\d+$`).
+- Applied consolidated weekly dependency, GitHub Actions, and container base-image updates superseding Dependabot PRs `#38`–`#45`: `actions/setup-node` `v7.1.0` -> `v7.2.0` (`8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce`), `next` `16.4.6` -> `16.5.0`, `@playwright/test` `1.65.1` -> `1.65.2`, `eslint` `10.15.0` -> `10.16.0`, `globals` `17.14.0` -> `17.15.0`, `@types/busboy` `1.5.4` -> `1.5.5`, `@aws-sdk/client-s3` `3.1152.0` -> `3.1184.0`, `sharp` `0.35.5` -> `0.35.6`, and `node:24.23.0-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143` across `apps/api/Dockerfile` and `apps/web/Dockerfile` (upstream Docker Hub `nginx:1.31-alpine-slim` and `postgres:19-bookworm` digests remain unchanged since `2026-11-23` / `2026-11-24`).
+
+### Security
+
+- Updated `pnpm-workspace.yaml` `overrides.cross-spawn` from `7.1.0` to `7.1.2` (`>=7.1.1`) and refreshed `pnpm-lock.yaml`, remediating `GHSA-w3gc-668g-rf8f` alongside `GHSA-ghv9-86vm-4v8m` and `GHSA-m6qr-m48x-3xhh` (`0` active npm dependency exceptions).
+
 ## [0.5.1] - 2026-12-03
 
 ### Fixed (`P1-05` `AC02` Upload-Recovery Review Hardening — PR `#21` Follow-Up)

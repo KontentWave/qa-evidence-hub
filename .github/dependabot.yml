@@ -26,6 +26,12 @@ updates:
           - "react-dom"
           - "@types/react"
           - "@types/react-dom"
+      evidence-and-storage:
+        patterns:
+          - "sharp"
+          - "@aws-sdk/*"
+          - "busboy"
+          - "@types/busboy"
       vitest-and-testing:
         patterns:
           - "vitest"
