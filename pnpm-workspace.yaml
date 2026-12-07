@@ -3,6 +3,7 @@ packages:
   - 'packages/*'
 
 overrides:
+  cross-spawn: 7.1.0
   effect: 3.22.5
 
 allowBuilds:

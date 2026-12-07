@@ -10,6 +10,7 @@ import {
   NotFoundException,
   type OnModuleDestroy,
   type OnModuleInit,
+  Optional,
   PayloadTooLargeException,
 } from '@nestjs/common';
 import {
@@ -57,6 +58,12 @@ import {
   StorageUncertainWriteError,
 } from './r2-evidence-storage.adapter';
 import { verifyConfirmedEvidenceUrl } from './url-sanitizer';
+
+export const EVIDENCE_MODULE_OPTIONS = Symbol('EVIDENCE_MODULE_OPTIONS');
+
+export interface EvidenceModuleOptions {
+  readonly runStartupCleanup?: boolean;
+}
 
 export interface ReconcileEvidenceOptions {
   readonly operationId?: string;
@@ -310,15 +317,54 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
     @Inject(EvidenceValidator) private readonly validator: EvidenceValidator,
     @Inject(TempUploadManager) private readonly tempManager: TempUploadManager,
     @Inject(API_ENV) private readonly env: ApiEnv,
+    @Optional()
+    @Inject(EVIDENCE_MODULE_OPTIONS)
+    private readonly moduleOptions?: EvidenceModuleOptions,
   ) {}
 
   public async onModuleInit(): Promise<void> {
-    await this.tempManager.cleanupOrphanedFiles();
+    if (this.moduleOptions?.runStartupCleanup === false) {
+      return;
+    }
+    const protectedOperationIds = await this.findProtectedTempOperationIds().catch(
+      () => new Set<string>(),
+    );
+    await this.tempManager.cleanupOrphanedFiles(protectedOperationIds);
     await this.prismaService.client.$executeRaw`
       DELETE FROM "evidence_upload_operations"
       WHERE "status" = 'PreReceipt'
         AND "lease_expires_at" <= CURRENT_TIMESTAMP
     `.catch(() => undefined);
+  }
+
+  private hasLocalInflightAttempt(operationId: string): boolean {
+    for (const entry of this.localInflightAttempts.values()) {
+      if (entry.operationId === operationId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async findProtectedTempOperationIds(): Promise<Set<string>> {
+    const protectedIds = new Set<string>();
+    for (const entry of this.localInflightAttempts.values()) {
+      protectedIds.add(entry.operationId);
+    }
+    const activeRows = await this.prismaService.client.$queryRaw<Array<{ id: string }>>`
+      SELECT "id"
+      FROM "evidence_upload_operations"
+      WHERE "lease_expires_at" > CURRENT_TIMESTAMP
+         OR ("status" = 'Completed' AND "completed_at" > CURRENT_TIMESTAMP - interval '30 seconds')
+    `;
+    if (Array.isArray(activeRows)) {
+      for (const row of activeRows) {
+        if (row?.id) {
+          protectedIds.add(row.id);
+        }
+      }
+    }
+    return protectedIds;
   }
 
   public onModuleDestroy(): void {
@@ -523,6 +569,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
         allowedFields: UPLOAD_ALLOWED_FIELDS,
         maxFileBytes: this.env.evidenceMaxBytes,
         maxReservedBytes: initialReservedBytes,
+        operationId,
       });
 
       try {
@@ -778,6 +825,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
         allowedFields: RETRY_ALLOWED_FIELDS,
         maxFileBytes: this.env.evidenceMaxBytes,
         maxReservedBytes: this.env.evidenceMaxBytes,
+        operationId,
       });
       try {
         const validated = await this.validator.validateScreenshotFile(
@@ -811,7 +859,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
     const settleMs = this.env.evidenceUncertainWriteSettleMs;
     const quotaLimit = BigInt(this.env.evidenceQuotaBytes);
 
-    const { generation, attemptId, reacquiredReservation } =
+    const { generation, attemptId } =
       await this.prismaService.client.$transaction(async (tx) => {
         await tx.$queryRaw`
           SELECT "id" FROM "owners" WHERE "id" = ${actor.ownerId}::uuid FOR UPDATE
@@ -859,9 +907,22 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           FOR UPDATE
         `;
         const opRow = lockedOps[0];
-        if (!opRow || opRow.canceled_at !== null) {
+        if (
+          !opRow ||
+          opRow.canceled_at !== null ||
+          opRow.status === UploadOperationStatus.Completed ||
+          opRow.status === UploadOperationStatus.DeletionPending ||
+          opRow.status === UploadOperationStatus.Deleted ||
+          opRow.status === UploadOperationStatus.PreReceipt
+        ) {
           req.resume();
-          throw new ConflictException();
+          throw new EvidenceOperationException({
+            status: HttpStatus.CONFLICT,
+            code: 'OPERATION_NOT_RETRYABLE',
+            message: 'Upload operation is no longer eligible for retry.',
+            operationId,
+            evidenceId,
+          });
         }
 
         const activeRows = await tx.$queryRaw<Array<{ cnt: number }>>`
@@ -882,7 +943,6 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
         }
 
         const priorReserved = BigInt(opRow.reserved_bytes ?? 0n);
-        let didReacquire = false;
         if (priorReserved < BigInt(expectedByteSize)) {
           const needed = BigInt(expectedByteSize) - priorReserved;
           const usageRows = await tx.$queryRaw<Array<{ used: bigint; reserved: bigint }>>`
@@ -910,7 +970,6 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
               evidenceId,
             });
           }
-          didReacquire = true;
         }
 
         const nextGen = opRow.current_generation + 1;
@@ -955,7 +1014,6 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
         return {
           generation: nextGen,
           attemptId: newAttemptId,
-          reacquiredReservation: didReacquire,
         };
       });
 
@@ -967,13 +1025,14 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           allowedFields: RETRY_ALLOWED_FIELDS,
           maxFileBytes: this.env.evidenceMaxBytes,
           maxReservedBytes: this.env.evidenceMaxBytes,
+          operationId,
         });
       } catch (err: unknown) {
         await this.markPreWriteRetryRejected(
           operationId,
           evidenceId,
           attemptId,
-          reacquiredReservation,
+          generation,
           'RECEIPT_FAILED',
         );
         throw err;
@@ -988,7 +1047,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
             operationId,
             evidenceId,
             attemptId,
-            reacquiredReservation,
+            generation,
             'VALIDATION_FAILED',
           );
           throw err;
@@ -1003,7 +1062,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
             operationId,
             evidenceId,
             attemptId,
-            reacquiredReservation,
+            generation,
             'IDENTITY_MISMATCH',
           );
           throw new EvidenceOperationException({
@@ -1039,10 +1098,22 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
     operationId: string,
     evidenceId: string,
     attemptId: string,
-    releaseIfNoOtherUnresolved: boolean,
+    generation: number,
     failureCode: string,
   ): Promise<void> {
     await this.prismaService.client.$transaction(async (tx) => {
+      const lockedOps = await tx.$queryRaw<
+        Array<{ status: string; current_generation: number; canceled_at: Date | null }>
+      >`
+        SELECT
+          "status"::text AS "status",
+          "current_generation",
+          "canceled_at"
+        FROM "evidence_upload_operations"
+        WHERE "id" = ${operationId}::uuid
+        FOR UPDATE
+      `;
+
       await tx.$executeRaw`
         UPDATE "evidence_upload_attempts"
         SET
@@ -1052,14 +1123,25 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
         WHERE "id" = ${attemptId}::uuid
       `;
 
+      const lockedOp = lockedOps[0];
+      if (
+        !lockedOp ||
+        lockedOp.canceled_at !== null ||
+        lockedOp.status === UploadOperationStatus.Completed ||
+        lockedOp.status === UploadOperationStatus.DeletionPending ||
+        lockedOp.status === UploadOperationStatus.Deleted ||
+        lockedOp.current_generation !== generation
+      ) {
+        return;
+      }
+
       const otherUnresolved = await tx.$queryRaw<Array<{ cnt: number }>>`
         SELECT COUNT(*)::int AS "cnt"
         FROM "evidence_upload_attempts"
         WHERE "operation_id" = ${operationId}::uuid
           AND "state" IN ('Committed', 'Uncertain', 'InFlight')
       `;
-      const shouldReleaseQuota =
-        releaseIfNoOtherUnresolved && (otherUnresolved[0]?.cnt ?? 0) === 0;
+      const shouldReleaseQuota = (otherUnresolved[0]?.cnt ?? 0) === 0;
 
       if (shouldReleaseQuota) {
         await tx.$executeRaw`
@@ -1070,6 +1152,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
             "reserved_bytes" = 0,
             "updated_at" = CURRENT_TIMESTAMP
           WHERE "id" = ${operationId}::uuid
+            AND "current_generation" = ${generation}
             AND "canceled_at" IS NULL
             AND "status" <> 'Completed'
         `;
@@ -1081,6 +1164,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
             "lease_expires_at" = NULL,
             "updated_at" = CURRENT_TIMESTAMP
           WHERE "id" = ${operationId}::uuid
+            AND "current_generation" = ${generation}
             AND "canceled_at" IS NULL
             AND "status" <> 'Completed'
         `;
@@ -1160,6 +1244,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
               operationId: params.operationId,
               evidenceId: params.evidenceId,
               attemptId: params.attemptId,
+              generation: params.generation,
               attemptState: UploadAttemptState.Committed,
               failureCode: 'INTEGRITY_MISMATCH',
               canReleaseQuotaIfAlone: false,
@@ -1208,6 +1293,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
               operationId: params.operationId,
               evidenceId: params.evidenceId,
               attemptId: params.attemptId,
+              generation: params.generation,
               attemptState: UploadAttemptState.Committed,
               failureCode: 'INTEGRITY_MISMATCH',
               canReleaseQuotaIfAlone: false,
@@ -1245,6 +1331,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
                 operationId: params.operationId,
                 evidenceId: params.evidenceId,
                 attemptId: params.attemptId,
+                generation: params.generation,
                 attemptState: UploadAttemptState.Uncertain,
                 failureCode: 'PRECONDITION_412_MISSING_HEAD',
                 canReleaseQuotaIfAlone: false,
@@ -1268,6 +1355,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
                 operationId: params.operationId,
                 evidenceId: params.evidenceId,
                 attemptId: params.attemptId,
+                generation: params.generation,
                 attemptState: UploadAttemptState.Committed,
                 failureCode: 'INTEGRITY_MISMATCH',
                 canReleaseQuotaIfAlone: false,
@@ -1296,6 +1384,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
               operationId: params.operationId,
               evidenceId: params.evidenceId,
               attemptId: params.attemptId,
+              generation: params.generation,
               attemptState: UploadAttemptState.RejectedNoCommit,
               failureCode: 'PROVIDER_REJECTED',
               canReleaseQuotaIfAlone: true,
@@ -1316,6 +1405,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
               operationId: params.operationId,
               evidenceId: params.evidenceId,
               attemptId: params.attemptId,
+              generation: params.generation,
               attemptState: UploadAttemptState.Uncertain,
               failureCode: code,
               canReleaseQuotaIfAlone: false,
@@ -1399,6 +1489,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
             "lease_expires_at" = NULL,
             "updated_at" = CURRENT_TIMESTAMP
           WHERE "id" = ${params.operationId}::uuid
+            AND "current_generation" = ${params.generation}
         `;
 
         return updatedEvidence;
@@ -1410,10 +1501,33 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
         throw error;
       }
 
-      // DB finalization failed after object was uploaded: release active lease so owner is not stuck,
-      // while retaining quota reservation and Pending/Failed record for retry or reconciliation.
+      // DB finalization failed after object was uploaded: release active lease only if this attempt's
+      // generation is still current, while retaining quota reservation and Pending/Failed record.
       await this.prismaService.client
         .$transaction(async (tx) => {
+          const lockedOps = await tx.$queryRaw<
+            Array<{ status: string; current_generation: number; canceled_at: Date | null }>
+          >`
+            SELECT
+              "status"::text AS "status",
+              "current_generation",
+              "canceled_at"
+            FROM "evidence_upload_operations"
+            WHERE "id" = ${params.operationId}::uuid
+            FOR UPDATE
+          `;
+          const lockedOp = lockedOps[0];
+          if (
+            !lockedOp ||
+            lockedOp.canceled_at !== null ||
+            lockedOp.status === UploadOperationStatus.Completed ||
+            lockedOp.status === UploadOperationStatus.DeletionPending ||
+            lockedOp.status === UploadOperationStatus.Deleted ||
+            lockedOp.current_generation !== params.generation
+          ) {
+            return;
+          }
+
           await tx.$executeRaw`
             UPDATE "evidence_upload_operations"
             SET
@@ -1421,6 +1535,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
               "lease_expires_at" = NULL,
               "updated_at" = CURRENT_TIMESTAMP
             WHERE "id" = ${params.operationId}::uuid
+              AND "current_generation" = ${params.generation}
               AND "canceled_at" IS NULL
               AND "status" <> 'Completed'
           `;
@@ -1451,11 +1566,24 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
     readonly operationId: string;
     readonly evidenceId: string;
     readonly attemptId: string;
+    readonly generation: number;
     readonly attemptState: UploadAttemptState;
     readonly failureCode: string;
     readonly canReleaseQuotaIfAlone: boolean;
   }): Promise<void> {
     await this.prismaService.client.$transaction(async (tx) => {
+      const lockedOps = await tx.$queryRaw<
+        Array<{ status: string; current_generation: number; canceled_at: Date | null }>
+      >`
+        SELECT
+          "status"::text AS "status",
+          "current_generation",
+          "canceled_at"
+        FROM "evidence_upload_operations"
+        WHERE "id" = ${params.operationId}::uuid
+        FOR UPDATE
+      `;
+
       if (
         params.attemptState === UploadAttemptState.Committed ||
         params.attemptState === UploadAttemptState.RejectedNoCommit
@@ -1464,7 +1592,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           UPDATE "evidence_upload_attempts"
           SET
             "state" = ${params.attemptState}::"upload_attempt_state",
-            "settled_at" = CURRENT_TIMESTAMP,
+            "settled_at" = COALESCE("settled_at", CURRENT_TIMESTAMP),
             "failure_code" = ${params.failureCode}
           WHERE "id" = ${params.attemptId}::uuid
         `;
@@ -1475,7 +1603,20 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
             "state" = ${params.attemptState}::"upload_attempt_state",
             "failure_code" = ${params.failureCode}
           WHERE "id" = ${params.attemptId}::uuid
+            AND "state" = 'InFlight'
         `;
+      }
+
+      const lockedOp = lockedOps[0];
+      if (
+        !lockedOp ||
+        lockedOp.canceled_at !== null ||
+        lockedOp.status === UploadOperationStatus.Completed ||
+        lockedOp.status === UploadOperationStatus.DeletionPending ||
+        lockedOp.status === UploadOperationStatus.Deleted ||
+        lockedOp.current_generation !== params.generation
+      ) {
+        return;
       }
 
       const unresolvedRows = await tx.$queryRaw<Array<{ cnt: number }>>`
@@ -1496,6 +1637,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
             "reserved_bytes" = 0,
             "updated_at" = CURRENT_TIMESTAMP
           WHERE "id" = ${params.operationId}::uuid
+            AND "current_generation" = ${params.generation}
             AND "canceled_at" IS NULL
             AND "status" <> 'Completed'
         `;
@@ -1507,6 +1649,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
             "lease_expires_at" = NULL,
             "updated_at" = CURRENT_TIMESTAMP
           WHERE "id" = ${params.operationId}::uuid
+            AND "current_generation" = ${params.generation}
             AND "canceled_at" IS NULL
             AND "status" <> 'Completed'
         `;
@@ -1538,6 +1681,8 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           evidence_id: string | null;
           storage_key: string;
           status: string;
+          current_generation: number;
+          canceled_at: Date | null;
           validated_byte_size: number | null;
         }>
       >`
@@ -1547,6 +1692,8 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           "evidence_id",
           "storage_key",
           "status"::text AS "status",
+          "current_generation",
+          "canceled_at",
           "validated_byte_size"
         FROM "evidence_upload_operations"
         WHERE "id" = ${operationId}::uuid
@@ -1590,16 +1737,29 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           alreadyDeleted: true,
           evidenceId: evRow.id,
           storageKey: opRow.storage_key,
+          expectedGeneration: opRow.current_generation,
         };
       }
 
-      const retainBytes = BigInt(opRow.validated_byte_size ?? 0);
+      const unresolvedAttempts = await tx.$queryRaw<Array<{ cnt: number }>>`
+        SELECT COUNT(*)::int AS "cnt"
+        FROM "evidence_upload_attempts"
+        WHERE "operation_id" = ${operationId}::uuid
+          AND "state" IN ('InFlight', 'Uncertain', 'Committed')
+      `;
+      const retainBytes =
+        (unresolvedAttempts[0]?.cnt ?? 0) > 0 ? BigInt(opRow.validated_byte_size ?? 0) : 0n;
+      const nextGeneration =
+        opRow.status === UploadOperationStatus.DeletionPending && opRow.canceled_at !== null
+          ? opRow.current_generation
+          : opRow.current_generation + 1;
+
       await tx.$executeRaw`
         UPDATE "evidence_upload_operations"
         SET
           "status" = 'DeletionPending'::"upload_operation_status",
           "canceled_at" = COALESCE("canceled_at", CURRENT_TIMESTAMP),
-          "current_generation" = "current_generation" + 1,
+          "current_generation" = ${nextGeneration},
           "lease_expires_at" = NULL,
           "reserved_bytes" = CASE
             WHEN "reserved_bytes" > 0 THEN "reserved_bytes"
@@ -1607,6 +1767,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           END,
           "updated_at" = CURRENT_TIMESTAMP
         WHERE "id" = ${operationId}::uuid
+          AND "current_generation" = ${opRow.current_generation}
       `;
 
       await tx.$executeRaw`
@@ -1622,6 +1783,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
         alreadyDeleted: false,
         evidenceId: evRow.id,
         storageKey: opRow.storage_key,
+        expectedGeneration: nextGeneration,
       };
     });
 
@@ -1654,43 +1816,87 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
       operationId,
       canceledInfo.evidenceId,
       canceledInfo.storageKey,
-      false,
+      canceledInfo.expectedGeneration,
     );
+  }
+
+  private async canSettleDeletionPendingAttempts(
+    operationId: string,
+    storageKey: string,
+    dryRun: boolean,
+  ): Promise<boolean> {
+    if (this.hasLocalInflightAttempt(operationId)) {
+      return false;
+    }
+
+    // Cleanup requires positive proof that no tracked write can still commit:
+    // (a) every tracked attempt recorded RejectedNoCommit or Committed (unsettled === 0), or
+    // (b) a single non-RejectedNoCommit attempt exists (unsettled === 1 && committed === 0) and
+    //     storage.locate observes the object at evidence/<operationId>, proving that sole
+    //     If-None-Match: * write already committed. Timeouts, restarts, --force-settle-orphaned,
+    //     and empty HEAD (locate === null) never settle an InFlight or Uncertain write.
+    const counts = await this.prismaService.client.$queryRaw<
+      Array<{ unsettled_cnt: number; committed_cnt: number }>
+    >`
+      SELECT
+        COUNT(*) FILTER (WHERE "state" IN ('InFlight', 'Uncertain'))::int AS "unsettled_cnt",
+        COUNT(*) FILTER (WHERE "state" = 'Committed')::int AS "committed_cnt"
+      FROM "evidence_upload_attempts"
+      WHERE "operation_id" = ${operationId}::uuid
+    `;
+    const unsettledCnt = counts[0]?.unsettled_cnt ?? 0;
+    const committedCnt = counts[0]?.committed_cnt ?? 0;
+
+    if (unsettledCnt === 0) {
+      return true;
+    }
+
+    if (unsettledCnt === 1 && committedCnt === 0) {
+      try {
+        const existing = await this.storage.locate(storageKey);
+        if (existing === null) {
+          return false;
+        }
+        if (!dryRun) {
+          await this.prismaService.client.$executeRaw`
+            UPDATE "evidence_upload_attempts"
+            SET
+              "state" = 'Committed'::"upload_attempt_state",
+              "settled_at" = COALESCE("settled_at", CURRENT_TIMESTAMP),
+              "failure_code" = COALESCE("failure_code", 'LATE_WRITE_OBSERVED_ON_CLEANUP')
+            WHERE "operation_id" = ${operationId}::uuid
+              AND "state" IN ('InFlight', 'Uncertain')
+              AND (
+                SELECT COUNT(*)::int
+                FROM "evidence_upload_attempts"
+                WHERE "operation_id" = ${operationId}::uuid
+                  AND "state" <> 'RejectedNoCommit'
+              ) = 1
+          `;
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    return false;
   }
 
   private async trySettleDeletionPendingOperation(
     operationId: string,
     evidenceId: string,
     storageKey: string,
-    forceSettleOrphaned: boolean,
+    expectedGeneration: number,
   ): Promise<DiscardEvidenceResponseDto> {
-    for (const entry of this.localInflightAttempts.values()) {
-      if (entry.operationId === operationId) {
-        return {
-          operationId,
-          evidenceId,
-          state: 'DeletionPending',
-          quotaReleased: false,
-        };
-      }
-    }
-
-    if (!forceSettleOrphaned) {
-      const unsettled = await this.prismaService.client.$queryRaw<Array<{ cnt: number }>>`
-        SELECT COUNT(*)::int AS "cnt"
-        FROM "evidence_upload_attempts"
-        WHERE "operation_id" = ${operationId}::uuid
-          AND "state" IN ('InFlight', 'Uncertain')
-          AND "settle_after" > CURRENT_TIMESTAMP
-      `;
-      if ((unsettled[0]?.cnt ?? 0) > 0) {
-        return {
-          operationId,
-          evidenceId,
-          state: 'DeletionPending',
-          quotaReleased: false,
-        };
-      }
+    const canSettle = await this.canSettleDeletionPendingAttempts(operationId, storageKey, false);
+    if (!canSettle) {
+      return {
+        operationId,
+        evidenceId,
+        state: 'DeletionPending',
+        quotaReleased: false,
+      };
     }
 
     try {
@@ -1713,16 +1919,38 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
       };
     }
 
-    await this.prismaService.client.$transaction(async (tx) => {
-      await tx.$executeRaw`
-        UPDATE "evidence_upload_attempts"
-        SET
-          "state" = 'RejectedNoCommit'::"upload_attempt_state",
-          "settled_at" = CURRENT_TIMESTAMP,
-          "failure_code" = COALESCE("failure_code", 'SETTLED_ON_DISCARD')
+    const didSettle = await this.prismaService.client.$transaction(async (tx) => {
+      const lockedOps = await tx.$queryRaw<
+        Array<{ status: string; current_generation: number }>
+      >`
+        SELECT "status"::text AS "status", "current_generation"
+        FROM "evidence_upload_operations"
+        WHERE "id" = ${operationId}::uuid
+        FOR UPDATE
+      `;
+      const lockedOp = lockedOps[0];
+      if (!lockedOp) {
+        return false;
+      }
+      if (lockedOp.status === UploadOperationStatus.Deleted) {
+        return true;
+      }
+      if (
+        lockedOp.status !== UploadOperationStatus.DeletionPending ||
+        lockedOp.current_generation !== expectedGeneration
+      ) {
+        return false;
+      }
+
+      const remainingUnsettled = await tx.$queryRaw<Array<{ cnt: number }>>`
+        SELECT COUNT(*)::int AS "cnt"
+        FROM "evidence_upload_attempts"
         WHERE "operation_id" = ${operationId}::uuid
           AND "state" IN ('InFlight', 'Uncertain')
       `;
+      if ((remainingUnsettled[0]?.cnt ?? 0) > 0) {
+        return false;
+      }
 
       await tx.$executeRaw`
         UPDATE "evidence"
@@ -1760,8 +1988,20 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           "lease_expires_at" = NULL,
           "updated_at" = CURRENT_TIMESTAMP
         WHERE "id" = ${operationId}::uuid
+          AND "current_generation" = ${expectedGeneration}
       `;
+
+      return true;
     });
+
+    if (!didSettle) {
+      return {
+        operationId,
+        evidenceId,
+        state: 'DeletionPending',
+        quotaReleased: false,
+      };
+    }
 
     return {
       operationId,
@@ -2113,15 +2353,24 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
     let cleanedTempFilesCount = 0;
 
     if (!dryRun) {
-      const pruned = await this.prismaService.client.$executeRaw`
-        DELETE FROM "evidence_upload_operations"
-        WHERE "owner_id" = ${actor.ownerId}::uuid
-          AND "status" = 'PreReceipt'
-          AND "lease_expires_at" <= CURRENT_TIMESTAMP
-      `;
+      const pruned = filterOperationId
+        ? await this.prismaService.client.$executeRaw`
+            DELETE FROM "evidence_upload_operations"
+            WHERE "owner_id" = ${actor.ownerId}::uuid
+              AND "id" = ${filterOperationId}::uuid
+              AND "status" = 'PreReceipt'
+              AND "lease_expires_at" <= CURRENT_TIMESTAMP
+          `
+        : await this.prismaService.client.$executeRaw`
+            DELETE FROM "evidence_upload_operations"
+            WHERE "owner_id" = ${actor.ownerId}::uuid
+              AND "status" = 'PreReceipt'
+              AND "lease_expires_at" <= CURRENT_TIMESTAMP
+          `;
       prunedPreReceiptCount = Number(pruned);
-      if (this.localInflightAttempts.size === 0) {
-        cleanedTempFilesCount = await this.tempManager.cleanupOrphanedFiles();
+      if (!filterOperationId) {
+        const protectedOperationIds = await this.findProtectedTempOperationIds();
+        cleanedTempFilesCount = await this.tempManager.cleanupOrphanedFiles(protectedOperationIds);
       }
     }
 
@@ -2134,6 +2383,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
             status: string;
             validated_sha256: string;
             validated_byte_size: number;
+            current_generation: number;
             canceled_at: Date | null;
             lease_live: boolean;
           }>
@@ -2145,6 +2395,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
             "status"::text AS "status",
             "validated_sha256",
             "validated_byte_size",
+            "current_generation",
             "canceled_at",
             ("lease_expires_at" IS NOT NULL AND "lease_expires_at" > CURRENT_TIMESTAMP) AS "lease_live"
           FROM "evidence_upload_operations"
@@ -2161,6 +2412,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
             status: string;
             validated_sha256: string;
             validated_byte_size: number;
+            current_generation: number;
             canceled_at: Date | null;
             lease_live: boolean;
           }>
@@ -2172,6 +2424,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
             "status"::text AS "status",
             "validated_sha256",
             "validated_byte_size",
+            "current_generation",
             "canceled_at",
             ("lease_expires_at" IS NOT NULL AND "lease_expires_at" > CURRENT_TIMESTAMP) AS "lease_live"
           FROM "evidence_upload_operations"
@@ -2187,21 +2440,30 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
     const deferredUncertain: string[] = [];
 
     for (const op of candidates) {
-      if (op.lease_live && !forceSettleOrphaned) {
+      if ((op.lease_live && !forceSettleOrphaned) || this.hasLocalInflightAttempt(op.id)) {
         deferredUncertain.push(op.id);
         continue;
       }
 
       if (op.canceled_at !== null || op.status === UploadOperationStatus.DeletionPending) {
         if (dryRun) {
-          deferredUncertain.push(op.id);
+          const wouldSettle = await this.canSettleDeletionPendingAttempts(
+            op.id,
+            op.storage_key,
+            true,
+          );
+          if (wouldSettle) {
+            completedDeletions.push(op.id);
+          } else {
+            deferredUncertain.push(op.id);
+          }
           continue;
         }
         const res = await this.trySettleDeletionPendingOperation(
           op.id,
           op.evidence_id,
           op.storage_key,
-          forceSettleOrphaned,
+          op.current_generation,
         );
         if (res.state === 'Deleted') {
           completedDeletions.push(op.id);
@@ -2217,26 +2479,63 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           located.sha256 !== op.validated_sha256 ||
           located.byteSize !== op.validated_byte_size
         ) {
-          integrityConflicts.push(op.id);
-          if (!dryRun) {
-            await this.prismaService.client.$transaction(async (tx) => {
-              await tx.$executeRaw`
-                UPDATE "evidence_upload_operations"
-                SET
-                  "status" = 'Failed'::"upload_operation_status",
-                  "lease_expires_at" = NULL,
-                  "updated_at" = CURRENT_TIMESTAMP
-                WHERE "id" = ${op.id}::uuid
-                  AND "canceled_at" IS NULL
-                  AND "status" <> 'Completed'
-              `;
-              await tx.$executeRaw`
-                UPDATE "evidence"
-                SET "state" = 'Failed'::"evidence_state", "updated_at" = CURRENT_TIMESTAMP
-                WHERE "id" = ${op.evidence_id}::uuid
-                  AND "state" IN ('Pending', 'Failed')
-              `;
-            });
+          if (dryRun) {
+            integrityConflicts.push(op.id);
+            continue;
+          }
+          const markedConflict = await this.prismaService.client.$transaction(async (tx) => {
+            const locked = await tx.$queryRaw<
+              Array<{
+                canceled_at: Date | null;
+                status: string;
+                current_generation: number;
+                lease_live: boolean;
+              }>
+            >`
+              SELECT
+                "canceled_at",
+                "status"::text AS "status",
+                "current_generation",
+                ("lease_expires_at" IS NOT NULL AND "lease_expires_at" > CURRENT_TIMESTAMP) AS "lease_live"
+              FROM "evidence_upload_operations"
+              WHERE "id" = ${op.id}::uuid
+              FOR UPDATE
+            `;
+            const lockedOp = locked[0];
+            if (
+              !lockedOp ||
+              lockedOp.canceled_at !== null ||
+              lockedOp.status === UploadOperationStatus.Completed ||
+              lockedOp.status === UploadOperationStatus.DeletionPending ||
+              lockedOp.status === UploadOperationStatus.Deleted ||
+              lockedOp.current_generation !== op.current_generation ||
+              (lockedOp.lease_live && !forceSettleOrphaned)
+            ) {
+              return false;
+            }
+            await tx.$executeRaw`
+              UPDATE "evidence_upload_operations"
+              SET
+                "status" = 'Failed'::"upload_operation_status",
+                "lease_expires_at" = NULL,
+                "updated_at" = CURRENT_TIMESTAMP
+              WHERE "id" = ${op.id}::uuid
+                AND "current_generation" = ${op.current_generation}
+                AND "canceled_at" IS NULL
+                AND "status" <> 'Completed'
+            `;
+            await tx.$executeRaw`
+              UPDATE "evidence"
+              SET "state" = 'Failed'::"evidence_state", "updated_at" = CURRENT_TIMESTAMP
+              WHERE "id" = ${op.evidence_id}::uuid
+                AND "state" IN ('Pending', 'Failed')
+            `;
+            return true;
+          });
+          if (markedConflict) {
+            integrityConflicts.push(op.id);
+          } else {
+            deferredUncertain.push(op.id);
           }
           continue;
         }
@@ -2244,18 +2543,34 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
         if (!dryRun) {
           const didFinalize = await this.prismaService.client.$transaction(async (tx) => {
             const locked = await tx.$queryRaw<
-              Array<{ canceled_at: Date | null; status: string }>
+              Array<{
+                canceled_at: Date | null;
+                status: string;
+                current_generation: number;
+                lease_live: boolean;
+              }>
             >`
-              SELECT "canceled_at", "status"::text AS "status"
+              SELECT
+                "canceled_at",
+                "status"::text AS "status",
+                "current_generation",
+                ("lease_expires_at" IS NOT NULL AND "lease_expires_at" > CURRENT_TIMESTAMP) AS "lease_live"
               FROM "evidence_upload_operations"
               WHERE "id" = ${op.id}::uuid
               FOR UPDATE
             `;
-            if (!locked[0] || locked[0].canceled_at !== null) {
+            const lockedOp = locked[0];
+            if (!lockedOp || lockedOp.canceled_at !== null) {
               return false;
             }
-            if (locked[0].status === UploadOperationStatus.Completed) {
+            if (lockedOp.status === UploadOperationStatus.Completed) {
               return true;
+            }
+            if (
+              lockedOp.current_generation !== op.current_generation ||
+              (lockedOp.lease_live && !forceSettleOrphaned)
+            ) {
+              return false;
             }
 
             await tx.$executeRaw`
@@ -2264,6 +2579,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
                 "state" = 'Committed'::"upload_attempt_state",
                 "settled_at" = COALESCE("settled_at", CURRENT_TIMESTAMP)
               WHERE "operation_id" = ${op.id}::uuid
+                AND "generation" <= ${op.current_generation}
                 AND "state" IN ('InFlight', 'Uncertain')
             `;
 
@@ -2284,6 +2600,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
                 "lease_expires_at" = NULL,
                 "updated_at" = CURRENT_TIMESTAMP
               WHERE "id" = ${op.id}::uuid
+                AND "current_generation" = ${op.current_generation}
             `;
 
             return true;
@@ -2299,51 +2616,93 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
         continue;
       }
 
-      // located === null (HEAD 404): only settle and release reservation if no tracked write can still commit!
+      // located === null (HEAD 404): neither timeout (settle_after), restart, --force-settle-orphaned,
+      // nor empty HEAD settles an InFlight or Uncertain attempt. Release reservation only when zero
+      // tracked attempts remain InFlight or Uncertain.
       const unsettledAttempts = await this.prismaService.client.$queryRaw<Array<{ cnt: number }>>`
         SELECT COUNT(*)::int AS "cnt"
         FROM "evidence_upload_attempts"
         WHERE "operation_id" = ${op.id}::uuid
           AND "state" IN ('InFlight', 'Uncertain')
-          AND "settle_after" > CURRENT_TIMESTAMP
       `;
 
-      if (!forceSettleOrphaned && (unsettledAttempts[0]?.cnt ?? 0) > 0) {
+      if ((unsettledAttempts[0]?.cnt ?? 0) > 0) {
         deferredUncertain.push(op.id);
         continue;
       }
 
-      if (!dryRun) {
-        await this.prismaService.client.$transaction(async (tx) => {
-          await tx.$executeRaw`
-            UPDATE "evidence_upload_attempts"
-            SET
-              "state" = 'RejectedNoCommit'::"upload_attempt_state",
-              "settled_at" = CURRENT_TIMESTAMP,
-              "failure_code" = COALESCE("failure_code", 'SETTLED_ABSENT_ON_RECONCILE')
-            WHERE "operation_id" = ${op.id}::uuid
-              AND "state" IN ('InFlight', 'Uncertain')
-          `;
-          await tx.$executeRaw`
-            UPDATE "evidence_upload_operations"
-            SET
-              "status" = 'Failed'::"upload_operation_status",
-              "reserved_bytes" = 0,
-              "lease_expires_at" = NULL,
-              "updated_at" = CURRENT_TIMESTAMP
-            WHERE "id" = ${op.id}::uuid
-              AND "canceled_at" IS NULL
-              AND "status" <> 'Completed'
-          `;
-          await tx.$executeRaw`
-            UPDATE "evidence"
-            SET "state" = 'Failed'::"evidence_state", "updated_at" = CURRENT_TIMESTAMP
-            WHERE "id" = ${op.evidence_id}::uuid
-              AND "state" = 'Pending'
-          `;
-        });
+      if (dryRun) {
+        releasedDormantFailed.push(op.id);
+        continue;
       }
-      releasedDormantFailed.push(op.id);
+
+      const didReleaseDormant = await this.prismaService.client.$transaction(async (tx) => {
+        const locked = await tx.$queryRaw<
+          Array<{
+            canceled_at: Date | null;
+            status: string;
+            current_generation: number;
+            lease_live: boolean;
+          }>
+        >`
+          SELECT
+            "canceled_at",
+            "status"::text AS "status",
+            "current_generation",
+            ("lease_expires_at" IS NOT NULL AND "lease_expires_at" > CURRENT_TIMESTAMP) AS "lease_live"
+          FROM "evidence_upload_operations"
+          WHERE "id" = ${op.id}::uuid
+          FOR UPDATE
+        `;
+        const lockedOp = locked[0];
+        if (
+          !lockedOp ||
+          lockedOp.canceled_at !== null ||
+          lockedOp.status === UploadOperationStatus.Completed ||
+          lockedOp.status === UploadOperationStatus.DeletionPending ||
+          lockedOp.status === UploadOperationStatus.Deleted ||
+          lockedOp.current_generation !== op.current_generation ||
+          (lockedOp.lease_live && !forceSettleOrphaned)
+        ) {
+          return false;
+        }
+
+        const recheckUnsettled = await tx.$queryRaw<Array<{ cnt: number }>>`
+          SELECT COUNT(*)::int AS "cnt"
+          FROM "evidence_upload_attempts"
+          WHERE "operation_id" = ${op.id}::uuid
+            AND "state" IN ('InFlight', 'Uncertain')
+        `;
+        if ((recheckUnsettled[0]?.cnt ?? 0) > 0) {
+          return false;
+        }
+
+        await tx.$executeRaw`
+          UPDATE "evidence_upload_operations"
+          SET
+            "status" = 'Failed'::"upload_operation_status",
+            "reserved_bytes" = 0,
+            "lease_expires_at" = NULL,
+            "updated_at" = CURRENT_TIMESTAMP
+          WHERE "id" = ${op.id}::uuid
+            AND "current_generation" = ${op.current_generation}
+            AND "canceled_at" IS NULL
+            AND "status" <> 'Completed'
+        `;
+        await tx.$executeRaw`
+          UPDATE "evidence"
+          SET "state" = 'Failed'::"evidence_state", "updated_at" = CURRENT_TIMESTAMP
+          WHERE "id" = ${op.evidence_id}::uuid
+            AND "state" = 'Pending'
+        `;
+        return true;
+      });
+
+      if (didReleaseDormant) {
+        releasedDormantFailed.push(op.id);
+      } else {
+        deferredUncertain.push(op.id);
+      }
     }
 
     return {

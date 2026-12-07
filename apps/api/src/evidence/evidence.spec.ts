@@ -104,6 +104,26 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
     expect(await manager.cleanupOrphanedFiles()).toBe(1);
     expect(await fs.readdir(tempDir)).toEqual([]);
 
+    // Active staged files (in-process or protected DB operationId) survive cleanup while abandoned files are removed.
+    const protectedOpId = '11111111-2222-4333-8444-555555555555';
+    const protectedStagedName = `upload-${protectedOpId}-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.part`;
+    const inProcessActivePath = path.join(tempDir, 'upload-inprocess-active.part');
+    const abandonedStagedName =
+      'upload-99999999-8888-4777-8666-555555555555-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.part';
+    await fs.writeFile(path.join(tempDir, protectedStagedName), 'active-db');
+    await fs.writeFile(inProcessActivePath, 'active-mem');
+    await fs.writeFile(path.join(tempDir, abandonedStagedName), 'abandoned');
+    manager.registerActiveFile(inProcessActivePath);
+    expect(manager.tryIncrementActiveBytes(10)).toBe(true);
+    expect(await manager.cleanupOrphanedFiles(new Set([protectedOpId]))).toBe(1);
+    expect((await fs.readdir(tempDir)).sort()).toEqual(
+      [protectedStagedName, 'upload-inprocess-active.part'].sort(),
+    );
+    manager.unregisterActiveFile(inProcessActivePath);
+    manager.releaseActiveBytes(10);
+    expect(await manager.cleanupOrphanedFiles()).toBe(2);
+    expect(await fs.readdir(tempDir)).toEqual([]);
+
     // 1. Non-multipart request rejected
     const badReq = Readable.from(['{}']) as unknown as IncomingMessage;
     badReq.headers = { 'content-type': 'application/json' };
@@ -271,6 +291,13 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
         }
         return 0;
       }
+      if (
+        sql.includes('SELECT "id"') &&
+        sql.includes('FROM "evidence_upload_operations"') &&
+        !sql.includes('FOR UPDATE')
+      ) {
+        return [...ops.values()].filter((o) => o.leaseLive).map((o) => ({ id: o.id }));
+      }
       if (sql.includes('SELECT COUNT(*)::int AS "cnt"') && sql.includes('lease_expires_at')) {
         const cnt = [...ops.values()].filter((o) => o.leaseLive).length;
         return [{ cnt }];
@@ -392,15 +419,26 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
         }
         return 1;
       }
+      if (sql.includes('"unsettled_cnt"') && sql.includes('"committed_cnt"')) {
+        const opId = values[0] as string;
+        const list = [...attempts.values()].filter((a) => a.operationId === opId);
+        return [
+          {
+            unsettled_cnt: list.filter((a) => a.state === 'InFlight' || a.state === 'Uncertain')
+              .length,
+            committed_cnt: list.filter((a) => a.state === 'Committed').length,
+          },
+        ];
+      }
       if (sql.includes('FROM "evidence_upload_attempts"')) {
         const opId = values[0] as string;
-        const requireUnsettledWindow = sql.includes('settle_after');
+        const includeCommitted = sql.includes("'Committed'");
         const cnt = [...attempts.values()].filter(
           (a) =>
             a.operationId === opId &&
-            (requireUnsettledWindow
-              ? (a.state === 'InFlight' || a.state === 'Uncertain') && a.settleFuture
-              : a.state !== 'RejectedNoCommit'),
+            (includeCommitted
+              ? a.state !== 'RejectedNoCommit'
+              : a.state === 'InFlight' || a.state === 'Uncertain'),
         ).length;
         return [{ cnt }];
       }
@@ -413,16 +451,19 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
         return 1;
       }
       if (sql.includes("SET") && sql.includes("'DeletionPending'::\"upload_operation_status\"")) {
-        const opId = values[values.length - 1] as string;
+        const [nextGen, retainBytes, opId] = values as [number, bigint, string, number];
         const op = ops.get(opId)!;
         op.status = 'DeletionPending';
         op.canceledAt = fixedNow;
-        op.currentGeneration += 1;
+        op.currentGeneration = nextGen;
         op.leaseLive = false;
+        if (op.reservedBytes <= 0n) {
+          op.reservedBytes = retainBytes;
+        }
         return 1;
       }
       if (sql.includes("SET") && sql.includes("'Deleted'::\"upload_operation_status\"")) {
-        const opId = values[values.length - 1] as string;
+        const opId = values[0] as string;
         const op = ops.get(opId)!;
         op.status = 'Deleted';
         op.reservedBytes = 0n;
@@ -430,7 +471,7 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
         return 1;
       }
       if (sql.includes("SET") && sql.includes("'Deleted'::\"evidence_state\"")) {
-        const evId = values[values.length - 1] as string;
+        const evId = values[0] as string;
         const ev = evidences.get(evId);
         if (ev) ev.state = 'Deleted';
         return 1;
@@ -464,6 +505,7 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
             status: o.status,
             validated_sha256: o.validatedSha256!,
             validated_byte_size: o.validatedByteSize!,
+            current_generation: o.currentGeneration,
             canceled_at: o.canceledAt,
             lease_live: o.leaseLive,
           }));
@@ -645,7 +687,17 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
       EvidenceOperationException,
     );
 
-    // 3. Uncertain write -> discard -> Deleted + idempotent repeat discard
+    // 3. Uncertain write -> discard keeps DeletionPending while absent -> late write lands -> Deleted + idempotent repeat discard
+    const readOnlyStartupService = new EvidenceService(
+      { client: mockClient } as unknown as PrismaService,
+      storage as EvidenceStoragePort,
+      validator,
+      tempManager,
+      env,
+      { runStartupCleanup: false },
+    );
+    await readOnlyStartupService.onModuleInit();
+
     storage.injectFault({ onPutOnce: async () => { throw new StorageUncertainWriteError(); } });
     const uncReq = buildMultipartRequest([
       { kind: 'field', name: 'projectId', value: PROJECT_ID },
@@ -658,10 +710,27 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
     } catch (e) {
       uncOpId = (e as EvidenceOperationException).details.operationId!;
     }
+    const discardedPending = await service.discardUploadOperation(ACTOR, uncOpId);
+    expect(discardedPending.state).toBe('DeletionPending');
+    expect(discardedPending.quotaReleased).toBe(false);
+
+    const dryDeferred = await service.reconcileUnresolvedOperations(ACTOR, {
+      operationId: uncOpId,
+      dryRun: true,
+      forceSettleOrphaned: true,
+    });
+    expect(dryDeferred.deferredUncertain).toContain(uncOpId);
+
+    await storage.writeRawObjectForTest(`evidence/${uncOpId}`, validPng, {
+      sha256: validSha,
+      byteSize: validPng.length,
+    });
     const discarded1 = await service.discardUploadOperation(ACTOR, uncOpId);
     expect(discarded1.state).toBe('Deleted');
+    expect(discarded1.quotaReleased).toBe(true);
     const discarded2 = await service.discardUploadOperation(ACTOR, uncOpId);
     expect(discarded2.state).toBe('Deleted');
+    expect(discarded2.quotaReleased).toBe(true);
 
     // 4. 412 Precondition Failed matching existing object succeeds cleanly!
     storage.injectFault({
@@ -900,10 +969,232 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
     ops.get(valFailRetryOpId)!.status = 'DeletionPending';
     ops.get(valFailRetryOpId)!.canceledAt = fixedNow;
     evidences.get(ops.get(valFailRetryOpId)!.evidenceId!)!.state = 'DeletionPending';
+    const dryDelSummary = await service.reconcileUnresolvedOperations(ACTOR, {
+      operationId: valFailRetryOpId,
+      dryRun: true,
+    });
+    expect(dryDelSummary.completedDeletions).toContain(valFailRetryOpId);
     const delSummary = await service.reconcileUnresolvedOperations(ACTOR, {
       operationId: valFailRetryOpId,
     });
     expect(delSummary.completedDeletions).toContain(valFailRetryOpId);
+
+    // Generation-mismatch guards on failure and finalization catch preserve newer generation state!
+    storage.injectFault({
+      onPutOnce: async (key) => {
+        const opId = key.replace(/^evidence\//, '');
+        const op = ops.get(opId)!;
+        op.currentGeneration = 2;
+        op.leaseLive = true;
+        throw new StorageProviderRejectedError('Stale generation 1 rejected');
+      },
+    });
+    let fencedFailOpId = '';
+    try {
+      await service.uploadScreenshotFromRequest(
+        ACTOR,
+        buildMultipartRequest([
+          { kind: 'field', name: 'projectId', value: PROJECT_ID },
+          { kind: 'field', name: 'title', value: 'Stale failure fenced' },
+          { kind: 'file', fieldName: 'file', filename: 'sf.png', mimeType: 'image/png', bytes: validPng },
+        ]),
+      );
+    } catch (e) {
+      fencedFailOpId = (e as EvidenceOperationException).details.operationId!;
+    }
+    expect(ops.get(fencedFailOpId)!.status).toBe('Pending');
+    expect(ops.get(fencedFailOpId)!.leaseLive).toBe(true);
+    ops.delete(fencedFailOpId);
+
+    service.setFaultHooksForTest({
+      onBeforeFinalizeReady: (opId) => {
+        ops.get(opId)!.currentGeneration = 2;
+        throw new Error('Transient DB error on superseded generation');
+      },
+    });
+    let fencedCatchOpId = '';
+    try {
+      await service.uploadScreenshotFromRequest(
+        ACTOR,
+        buildMultipartRequest([
+          { kind: 'field', name: 'projectId', value: PROJECT_ID },
+          { kind: 'field', name: 'title', value: 'Stale finalize error fenced' },
+          { kind: 'file', fieldName: 'file', filename: 'sfc.png', mimeType: 'image/png', bytes: validPng },
+        ]),
+      );
+    } catch (e) {
+      fencedCatchOpId = (e as EvidenceOperationException).details.operationId!;
+    }
+    service.setFaultHooksForTest(null);
+    expect(ops.get(fencedCatchOpId)!.status).toBe('Pending');
+    expect(ops.get(fencedCatchOpId)!.leaseLive).toBe(true);
+    ops.delete(fencedCatchOpId);
+
+    // Reconcile dryRun integrityConflicts + multi-attempt DeletionPending deferral + stale pre-write retry fencing
+    const multiUncertainOpId = crypto.randomUUID();
+    const multiUncertainEvId = crypto.randomUUID();
+    evidences.set(multiUncertainEvId, {
+      id: multiUncertainEvId,
+      projectId: PROJECT_ID,
+      sessionId: null,
+      kind: 'Screenshot',
+      state: 'DeletionPending',
+      title: 'Multi uncertain',
+      tags: [],
+      submittedAt: fixedNow,
+      createdBy: ACTOR.ownerId,
+    });
+    ops.set(multiUncertainOpId, {
+      id: multiUncertainOpId,
+      ownerId: ACTOR.ownerId,
+      evidenceId: multiUncertainEvId,
+      projectId: PROJECT_ID,
+      storageKey: `evidence/${multiUncertainOpId}`,
+      status: 'DeletionPending',
+      reservedBytes: 512n,
+      validatedMimeType: 'image/png',
+      validatedByteSize: validPng.length,
+      validatedSha256: validSha,
+      currentGeneration: 3,
+      leaseLive: false,
+      canceledAt: fixedNow,
+    });
+    attempts.set(crypto.randomUUID(), {
+      id: crypto.randomUUID(),
+      operationId: multiUncertainOpId,
+      state: 'Uncertain',
+      settleFuture: false,
+    });
+    attempts.set(crypto.randomUUID(), {
+      id: crypto.randomUUID(),
+      operationId: multiUncertainOpId,
+      state: 'InFlight',
+      settleFuture: false,
+    });
+    const multiDiscardRes = await service.discardUploadOperation(ACTOR, multiUncertainOpId);
+    expect(multiDiscardRes.state).toBe('DeletionPending');
+    expect(multiDiscardRes.quotaReleased).toBe(false);
+    ops.delete(multiUncertainOpId);
+
+    // Pre-write retry rejection fenced when a newer generation superseded the retry
+    const retryFenceOpId = crypto.randomUUID();
+    const retryFenceEvId = crypto.randomUUID();
+    evidences.set(retryFenceEvId, {
+      id: retryFenceEvId,
+      projectId: PROJECT_ID,
+      sessionId: null,
+      kind: 'Screenshot',
+      state: 'Failed',
+      title: 'Pre-write retry fence',
+      tags: [],
+      submittedAt: fixedNow,
+      createdBy: ACTOR.ownerId,
+    });
+    ops.set(retryFenceOpId, {
+      id: retryFenceOpId,
+      ownerId: ACTOR.ownerId,
+      evidenceId: retryFenceEvId,
+      projectId: PROJECT_ID,
+      storageKey: `evidence/${retryFenceOpId}`,
+      status: 'Failed',
+      reservedBytes: 0n,
+      validatedMimeType: 'image/png',
+      validatedByteSize: validPng.length,
+      validatedSha256: validSha,
+      currentGeneration: 1,
+      leaseLive: false,
+      canceledAt: null,
+    });
+    const origVal = validator.validateScreenshotFile.bind(validator);
+    validator.validateScreenshotFile = async () => {
+      ops.get(retryFenceOpId)!.currentGeneration = 99;
+      throw new RequestValidationException([{ field: 'file', issues: ['bad image'] }]);
+    };
+    try {
+      await expect(
+        service.retryUploadFromRequest(
+          ACTOR,
+          retryFenceOpId,
+          buildMultipartRequest([
+            { kind: 'file', fieldName: 'file', filename: 'bad.png', mimeType: 'image/png', bytes: validPng },
+          ]),
+        ),
+      ).rejects.toBeInstanceOf(RequestValidationException);
+    } finally {
+      validator.validateScreenshotFile = origVal;
+    }
+    expect(ops.get(retryFenceOpId)!.status).toBe('Pending');
+    expect(ops.get(retryFenceOpId)!.leaseLive).toBe(true);
+    ops.delete(retryFenceOpId);
+
+    // Reconcile dryRun integrityConflicts + generation-advance deferral during storage.locate
+    const raceReconcileOpId = crypto.randomUUID();
+    const raceReconcileEvId = crypto.randomUUID();
+    evidences.set(raceReconcileEvId, {
+      id: raceReconcileEvId,
+      projectId: PROJECT_ID,
+      sessionId: null,
+      kind: 'Screenshot',
+      state: 'Failed',
+      title: 'Reconcile generation advance',
+      tags: [],
+      submittedAt: fixedNow,
+      createdBy: ACTOR.ownerId,
+    });
+    ops.set(raceReconcileOpId, {
+      id: raceReconcileOpId,
+      ownerId: ACTOR.ownerId,
+      evidenceId: raceReconcileEvId,
+      projectId: PROJECT_ID,
+      storageKey: `evidence/${raceReconcileOpId}`,
+      status: 'Failed',
+      reservedBytes: 256n,
+      validatedMimeType: 'image/png',
+      validatedByteSize: validPng.length,
+      validatedSha256: validSha,
+      currentGeneration: 1,
+      leaseLive: false,
+      canceledAt: null,
+    });
+    const dryConflictSummary = await service.reconcileUnresolvedOperations(ACTOR, {
+      dryRun: true,
+    });
+    expect(Array.isArray(dryConflictSummary.integrityConflicts)).toBe(true);
+
+    const origLocate = storage.locate.bind(storage);
+    storage.locate = async (k: string) => {
+      if (k === `evidence/${raceReconcileOpId}`) {
+        ops.get(raceReconcileOpId)!.currentGeneration += 1;
+      }
+      return origLocate(k);
+    };
+    try {
+      const absentRace = await service.reconcileUnresolvedOperations(ACTOR, {
+        operationId: raceReconcileOpId,
+      });
+      expect(absentRace.deferredUncertain).toContain(raceReconcileOpId);
+
+      await storage.writeRawObjectForTest(`evidence/${raceReconcileOpId}`, validPng, {
+        sha256: null,
+        byteSize: validPng.length,
+      });
+      const conflictRace = await service.reconcileUnresolvedOperations(ACTOR, {
+        operationId: raceReconcileOpId,
+      });
+      expect(conflictRace.deferredUncertain).toContain(raceReconcileOpId);
+
+      await storage.writeRawObjectForTest(`evidence/${raceReconcileOpId}`, validPng, {
+        sha256: validSha,
+        byteSize: validPng.length,
+      });
+      const finalizeRace = await service.reconcileUnresolvedOperations(ACTOR, {
+        operationId: raceReconcileOpId,
+      });
+      expect(finalizeRace.deferredUncertain).toContain(raceReconcileOpId);
+    } finally {
+      storage.locate = origLocate;
+      ops.delete(raceReconcileOpId);
+    }
 
     // 412 with missing HEAD -> 503 STORAGE_UNAVAILABLE
     storage.injectFault({
@@ -1091,5 +1382,5 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
     void ConflictException;
     void StorageObjectNotFoundError;
     service.onModuleDestroy();
-  });
+  }, 15_000);
 });

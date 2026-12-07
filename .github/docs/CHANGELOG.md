@@ -4,6 +4,18 @@ All notable changes to QA Evidence Hub are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-1.0 versions (`0.x.y`) reflect active Phase 1 development on synthetic data only; real client data remains unauthorized until `F03`–`F04` and the section 8 production audit verdict pass in `P1-13`.
 
+## [0.5.1] - 2026-12-03
+
+### Fixed (`P1-05` `AC02` Upload-Recovery Review Hardening — PR `#21` Follow-Up)
+
+- Retained `DeletionPending` (and unresolved `Pending`/`Failed`) state and `reserved_bytes` quota reservations in `EvidenceService` (`apps/api/src/evidence/evidence.service.ts`) while any tracked upload attempt can still commit across `settle_after` timeouts, API restarts (empty in-memory attempt map), empty `HEAD` (`locate === null`), and `--force-settle-orphaned`; documented in `.github/docs/runbook.md` §7 and `ADR-004` that cleanup and quota release require either `0` `InFlight`/`Uncertain` attempts or single-attempt `If-None-Match: *` object presence (`locate !== null`, persisted as `Committed` before delete) plus confirmed removal (`locate === null`).
+- Made `scripts/reconcile-evidence.ts --dry-run` strictly read-only throughout the CLI lifecycle (`AppModule.register(env, { runStartupCleanup: false })` skips startup `PreReceipt` pruning and temp-file removal, and `reconcileUnresolvedOperations(..., { dryRun: true })` performs zero DB or storage writes/deletes), while scoping staged filenames (`upload-<operationId>-<uuid>.part`) and live-lease checks (`TempUploadManager`, `EvidenceService`) so mutating reconciliation and API startup remove genuinely abandoned `.part` files without touching active uploads.
+- Guarded shared `evidence_upload_operations` and `evidence` updates across pre-write retry rejection, provider write failure, post-`PUT` finalization catch, discard settlement, and reconciliation inside `FOR UPDATE` transactions checking exact `current_generation`, allowing lease-expired older attempts to record their own `evidence_upload_attempts` outcomes without clearing a newer retry's live lease, `Pending` status, or single quota reservation; verified in `evidence-upload-recovery.spec.ts`, `storage-quota.spec.ts`, `reconcile-evidence.test.mjs`, and audit run [20261203T195834Z-ae6d020](./audit/20261203T195834Z-ae6d020/README.md).
+
+### Security
+
+- Remediated `cross-spawn` `GHSA-ghv9-86vm-4v8m` (`7.0.6` -> `7.1.0`) via `pnpm-workspace.yaml` `overrides.cross-spawn: 7.1.0` (`0` active npm dependency exceptions) and recorded owner-approved, `nginx`-only, target/package/version/CVE-pinned 30-day (`2026-12-03` -> `2027-01-02`) container scan exceptions in `scripts/container-scan-exceptions.json` and `.github/docs/runbook.md` §4 (`busybox`, `busybox-binsh`, `ssl_client` `@ 1.37.0-r31` `CVE-2026-140044`; `libcrypto3`, `libssl3` `@ 3.5.9-r1` `CVE-2026-107494`, `CVE-2026-124709`) pending an upstream Docker Hub `nginx:1.31-alpine-slim` rebuild.
+
 ## [0.5.0] - 2026-11-30
 
 ### Added (`P1-05` — Screenshot evidence capture, storage recovery, discard, and private retrieval)

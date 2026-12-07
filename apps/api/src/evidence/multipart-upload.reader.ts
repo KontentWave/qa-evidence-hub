@@ -28,7 +28,11 @@ export interface ReadMultipartOptions {
   readonly allowedFields: ReadonlySet<string>;
   readonly maxFileBytes: number;
   readonly maxReservedBytes: number;
+  readonly operationId?: string;
 }
+
+const STAGED_OPERATION_TEMP_FILE_REGEX =
+  /^upload-([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})-[0-9a-f-]+\.part$/i;
 
 function stripAsciiControlChars(value: string): string {
   let out = '';
@@ -55,6 +59,7 @@ function sanitizeOriginalFilename(rawFilename: string | undefined): string | nul
 
 export class TempUploadManager {
   private activeBytes = 0;
+  private readonly activeFilePaths = new Set<string>();
 
   constructor(
     private readonly tempDir: string,
@@ -65,24 +70,46 @@ export class TempUploadManager {
     return this.tempDir;
   }
 
+  public registerActiveFile(filePath: string): void {
+    this.activeFilePaths.add(path.resolve(filePath));
+  }
+
+  public unregisterActiveFile(filePath: string): void {
+    this.activeFilePaths.delete(path.resolve(filePath));
+  }
+
   public async ensurePrivateDir(): Promise<void> {
     await fsPromises.mkdir(this.tempDir, { recursive: true, mode: 0o700 });
     await fsPromises.chmod(this.tempDir, 0o700).catch(() => undefined);
   }
 
-  public async cleanupOrphanedFiles(): Promise<number> {
+  public async cleanupOrphanedFiles(
+    protectedOperationIds: ReadonlySet<string> = new Set(),
+  ): Promise<number> {
     await this.ensurePrivateDir();
+    const protectedLower = new Set(
+      [...protectedOperationIds].map((operationId) => operationId.toLowerCase()),
+    );
     const entries = await fsPromises.readdir(this.tempDir, { withFileTypes: true });
     let removed = 0;
     for (const entry of entries) {
       if (!entry.isFile()) {
         continue;
       }
-      const target = path.join(this.tempDir, entry.name);
+      const target = path.resolve(this.tempDir, entry.name);
+      if (this.activeFilePaths.has(target)) {
+        continue;
+      }
+      const match = STAGED_OPERATION_TEMP_FILE_REGEX.exec(entry.name);
+      if (match && protectedLower.has(match[1]!.toLowerCase())) {
+        continue;
+      }
       await fsPromises.rm(target, { force: true });
       removed += 1;
     }
-    this.activeBytes = 0;
+    if (this.activeFilePaths.size === 0) {
+      this.activeBytes = 0;
+    }
     return removed;
   }
 
@@ -117,10 +144,11 @@ export async function readSingleFileMultipartRequest(
 
   await tempManager.ensurePrivateDir();
 
-  const tempFilePath = path.join(
-    tempManager.directoryPath,
-    `upload-${crypto.randomUUID()}.part`,
-  );
+  const tempFileName = options.operationId
+    ? `upload-${options.operationId.toLowerCase()}-${crypto.randomUUID()}.part`
+    : `upload-${crypto.randomUUID()}.part`;
+  const tempFilePath = path.join(tempManager.directoryPath, tempFileName);
+  tempManager.registerActiveFile(tempFilePath);
 
   const fields = new Map<string, string[]>();
   let fileCount = 0;
@@ -138,16 +166,20 @@ export async function readSingleFileMultipartRequest(
       return;
     }
     cleanedUp = true;
-    if (writeStream && !writeStream.destroyed) {
-      writeStream.destroy();
-    }
-    if (writeDonePromise) {
-      await writeDonePromise.catch(() => undefined);
-    }
-    await fsPromises.rm(tempFilePath, { force: true }).catch(() => undefined);
-    if (bytesTrackedInTempManager > 0) {
-      tempManager.releaseActiveBytes(bytesTrackedInTempManager);
-      bytesTrackedInTempManager = 0;
+    try {
+      if (writeStream && !writeStream.destroyed) {
+        writeStream.destroy();
+      }
+      if (writeDonePromise) {
+        await writeDonePromise.catch(() => undefined);
+      }
+      await fsPromises.rm(tempFilePath, { force: true }).catch(() => undefined);
+    } finally {
+      tempManager.unregisterActiveFile(tempFilePath);
+      if (bytesTrackedInTempManager > 0) {
+        tempManager.releaseActiveBytes(bytesTrackedInTempManager);
+        bytesTrackedInTempManager = 0;
+      }
     }
   };
 
