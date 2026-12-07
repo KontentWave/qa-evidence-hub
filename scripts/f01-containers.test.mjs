@@ -414,10 +414,15 @@ test(
     );
     assert.doesNotMatch(`${provisionOut.stdout}\n${provisionOut.stderr}`, new RegExp(ownerPassword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 
-    // 5b. On Node 24.22.3 (production API image), verify AUTH_PASSWORD_SCRYPT_LN=17 and 18 fail validation cleanly,
+    // 5b. On the pinned Node 24 LTS production API image, verify AUTH_PASSWORD_SCRYPT_LN=17 and 18 fail validation cleanly,
     // while upper bound 16 initializes the API and verifies both fresh ln=16 hashes and CLI-provisioned hashes (including under ln=14).
+    const apiDockerfileRaw = await fs.readFile(path.join(repoRoot, 'apps/api/Dockerfile'), 'utf8');
+    const runnerFromMatch = /^FROM node:(\d+\.\d+\.\d+)-trixie-slim@sha256:[0-9a-f]{64} AS runner$/m.exec(apiDockerfileRaw);
+    assert.ok(runnerFromMatch, 'Expected apps/api/Dockerfile runner stage to pin node:<semver>-trixie-slim@sha256:<64-hex>');
+    const expectedApiNodeVersion = `v${runnerFromMatch[1]}`;
+    assert.match(expectedApiNodeVersion, /^v24\.\d+\.\d+$/);
     const apiNodeVersionOut = await execFileAsync('docker', ['run', '--rm', apiImageId, 'node', '--version']);
-    assert.equal(apiNodeVersionOut.stdout.trim(), 'v24.22.3');
+    assert.equal(apiNodeVersionOut.stdout.trim(), expectedApiNodeVersion);
 
     for (const rejectedLn of ['17', '18']) {
       let rejectedExit = 0;
@@ -462,7 +467,7 @@ test(
       'const { AuthService } = require("./dist/auth/auth.service");',
       'const { PrismaService } = require("./dist/prisma/prisma.service");',
       '(async () => {',
-      '  assert.equal(process.version, "v24.22.3");',
+      `  assert.equal(process.version, ${JSON.stringify(expectedApiNodeVersion)});`,
       '  const baseRaw = {',
       '    NODE_ENV: "production",',
       '    APP_ORIGIN: "http://127.0.0.1:8080",',
