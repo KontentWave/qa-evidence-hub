@@ -1,4 +1,4 @@
-FROM node:24.22.3-trixie-slim@sha256:4d00acb4bcc42c454c4eb801526f7ad7f772ea3bd4fd168c5cc2e384abcbb9d4 AS deps
+FROM node:24.23.0-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS deps
 
 WORKDIR /workspace
 RUN corepack enable pnpm
@@ -15,7 +15,7 @@ FROM deps AS builder
 COPY apps/api ./apps/api
 RUN pnpm --filter @qa-evidence-hub/api build && CI=true pnpm prune --prod --ignore-scripts
 
-FROM node:24.22.3-trixie-slim@sha256:4d00acb4bcc42c454c4eb801526f7ad7f772ea3bd4fd168c5cc2e384abcbb9d4 AS runner
+FROM node:24.23.0-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS runner
 
 WORKDIR /app
 ENV NODE_ENV=production
