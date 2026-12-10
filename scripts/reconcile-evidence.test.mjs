@@ -570,7 +570,12 @@ test('mutating reconcile-evidence.ts keeps a staged upload that begins after liv
       },
       body: form,
     });
-    const stagedPath = await stagedReached;
+    const stagedPath = await Promise.race([
+      stagedReached,
+      uploadPromise.then((res) => {
+        throw new Error(`Upload ended with HTTP ${res.status} before its file was staged`);
+      }),
+    ]);
     assert.equal(Buffer.compare(await fs.readFile(stagedPath), validPng), 0);
 
     // 3. Cleanup resumes while that upload is mid-flight.
