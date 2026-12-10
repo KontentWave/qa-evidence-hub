@@ -1,0 +1,22 @@
+# 11 — Build, Release, Configuration, and Supply Chain (`P1-05` R2 Gateway-Timeout Reservation and Live Staging-Cleanup Follow-Up)
+
+- **Run ID:** `20261210T123313Z-76d130a`
+- **Reviewed baseline:** `76d130a38cec6e752aa0714ad5e85b1d5e0421ac` (prior baseline `1b29eb0`)
+- **Scope and limits:** local runtime and static gates. Release workflow, GHCR push and SBOM retention run only after merge. Advisory data came from the digest-pinned `Trivy 0.76.2` image and its locally cached vulnerability database on `2026-12-10`.
+
+## Checks Executed
+
+| Check | Evidence Type | Result | Evidence |
+| :---- | :---- | :---- | :---- |
+| `@sha256:` image digests, 40-character workflow action SHAs, locked `pnpm-lock.yaml`, `.editorconfig` format (`196` files), ESLint, strict TypeScript, OpenAPI zero drift, `pnpm build` | Local WSL2 | `PASS` | `pnpm verify:digests`, `pnpm verify:workflows`, `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm openapi:check`, `pnpm build` |
+| `0` Gitleaks leaks, AST SAST (`135` files) and Trivy IaC clean, `pnpm audit` `0` unresolved HIGH/CRITICAL, `653` SPDX license entries (`6` reviewed exceptions), `5/5` blocking fixtures | Local WSL2 + Docker | `PASS` | `pnpm verify:security:{secrets,static,deps}`, `pnpm verify:licenses`, `pnpm test:gates:blocking` |
+| Fresh `--no-cache-filter runner` builds of `api` (`libc6 2.41-12+deb13u6`, `sha256:7f6abe5e363237f6dfb7a005c0dd54665acb9828690df0f1daca06d779821cd5`) and `web` (`sha256:af7e65f6bdda8c5461ab0817b56de9ad87cb9ddc496925228b0491a8b0adf94c`) plus the pinned `nginx` image carry `0` unreviewed HIGH/CRITICAL findings | Local Docker (`Trivy 0.76.2`) | `PASS` | `pnpm verify:security:containers` (`api`, `web`, `nginx` roles evaluated before `postgres`) |
+| Pinned `postgres:19-bookworm@sha256:f8b826440669ad283328d2ac8326682539eddd91867904ad5abf4ec19269d241` against the same scan | Local Docker (`Trivy 0.76.2`) | `FAIL` | `13` unreviewed HIGH OS findings, see `P105-RV-09` below |
+| Dependency manifests, Dockerfiles, Compose files and workflows are unchanged by this change; the test-only barrier preload is not copied into the `api` image | Static + local Docker | `PASS` | `git diff 1b29eb0..HEAD --stat`, `.dockerignore` |
+| Trusted-ref `release.yml` private GHCR push and SPDX SBOM retention | GitHub Actions `Release` | `NOT VERIFIED` | Runs only on `refs/heads/main` and `refs/tags/v*` after merge by `F02` design |
+
+## Findings
+
+- **`P105-RV-09` (confirmed defect, Medium, `open`, `Pending owner decision`):** the unmodified third-party `postgres:19-bookworm` image (Debian `12.15`) carries two HIGH OS advisories that have Debian fixes: `CVE-2026-53613` (util-linux `mount` time-of-check/time-of-use via `/etc/fstab` `user`/`users` entries; `bsdutils`, `libblkid1`, `libfdisk1`, `libmount1`, `libsmartcols1`, `libuuid1`, `mount`, `util-linux`, `util-linux-extra` `2.38.1-5+deb12u3` -> `+deb12u4`) and `CVE-2026-136270` (GNU C Library `OUTPUT_CHARSET` not sanitized for `AT_SECURE` programs, published `2026-12-08`; `libc-bin`, `libc-l10n`, `libc6`, `locales` `2.36-9+deb12u14` -> `+deb12u15`). Confidence: high that the gate fails and the packages are present; unverified whether either is reachable, since both require local code execution or a setuid/`fstab` mount context and PostgreSQL runs unexposed on `internal: true` `data_net` with synthetic data only. The upstream tag still resolves to the pinned digest, so a pin bump cannot clear it today. Expected versus observed: the gate should exit `0`; it exits `1`. Consequence: the required `F01 Containers, Nginx & Playwright Smoke` check fails on the final head until the image is rebuilt upstream or time-boxed exceptions exist. Smallest actions: (a) owner-approved, `postgres`-only, package/version/CVE-pinned exceptions with a `30`-day horizon in `scripts/container-scan-exceptions.json` and `runbook.md` §4 (existing precedent), or (b) wait for an upstream rebuild. Acceptance check: `pnpm verify:security:containers` exits `0`. This run records neither exception nor approval.
+- **Environment artifact, not a defect:** an earlier scan in this run flagged the `api` image for `libc6 2.41-12+deb13u5`. The image had been built by `f01-containers` with the Docker layer cache, which reused an older `apt-get upgrade` layer. A fresh no-cache build (as CI performs) carries `deb13u6` and passes.
+- `VG-P105-01` and `VG-P105-02` (live R2) and the post-merge `release.yml` run remain `NOT VERIFIED` as described in the run index.

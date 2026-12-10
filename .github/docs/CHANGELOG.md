@@ -4,6 +4,21 @@ All notable changes to QA Evidence Hub are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-1.0 versions (`0.x.y`) reflect active Phase 1 development on synthetic data only; real client data remains unauthorized until `F03`–`F04` and the section 8 production audit verdict pass in `P1-13`.
 
+## [0.5.3] - 2026-12-10
+
+### Fixed (`P1-05` `AC02` Follow-Up — R2 Gateway-Timeout Reservation and Live Staging Cleanup)
+
+- Classified an HTTP `504` from `R2EvidenceStorageAdapter.putOnce` (`apps/api/src/evidence/r2-evidence-storage.adapter.ts`) as `StorageUncertainWriteError` instead of `StorageProviderRejectedError`, so the attempt is recorded `Uncertain` and keeps its exact `reserved_bytes` until positive settlement proof exists; discard, normal/forced reconciliation, a late write, and repeated discard now follow the existing `DeletionPending` rules instead of releasing quota and marking `Deleted` while a delayed `PUT` can still recreate an untracked private object (`P105-RV-07`). The conditional `PUT` (`If-None-Match: *`), the `412` `HEAD` reconciliation, and definite pre-commit rejections (`400`, `403`, `503`) are unchanged.
+- Made API startup and mutating `scripts/reconcile-evidence.ts` cleanup safe for uploads that begin while cleanup runs: `TempUploadManager.cleanupOrphanedFiles` (`apps/api/src/evidence/multipart-upload.reader.ts`) now scans the staging directory first and resolves PostgreSQL lease ownership afterwards through `EvidenceService.findProtectedTempOperationIds` (a new upload and a retry of an unfinished operation commit their lease before they stage their file), and when ownership cannot be resolved it removes nothing and raises `StagedUploadOwnershipUnresolvedError` — API startup tolerates it, whereas startup previously deleted every staged file when the lease query failed (`P105-RV-08`).
+
+### Added
+
+- Red-first regressions: an SDK-shaped `504` case in `apps/api/src/evidence/r2-evidence-storage.adapter.spec.ts`; a PostgreSQL 19 flow in `apps/api/test/evidence-upload-recovery.spec.ts` that drives the real adapter through an in-memory simulated S3 client (`Uncertain` attempt and exact reservation before discard, `DeletionPending` across empty `HEAD` with normal and forced reconciliation, late write, cleanup, never `Ready`, repeated discard releasing once); three startup-cleanup cases in `apps/api/src/evidence/evidence.spec.ts`; and a barrier-driven test in `scripts/reconcile-evidence.test.mjs` that runs the unfiltered mutating `reconcile-evidence.ts --json` beside a live API sharing the database and staging directory, using the test-only `node --import` preload `scripts/reconcile-evidence.cleanup-barrier.mjs` (excluded from container images by `.dockerignore`).
+
+### Changed
+
+- Updated `.github/docs/runbook.md` §7 (provider outcome classification, scan-then-resolve staging cleanup, uncertain-ownership behavior, residual retry-of-`Completed` gap `VG-P105-03`) and `.github/docs/adr/004-private-r2-evidence-storage.md`; live private R2 verification of `500`/`502`/`504` behavior remains in `P1-11` / `F03` (`VG-P105-02`).
+
 ## [0.5.2] - 2026-12-07
 
 ### Changed (Dependabot Grouping & Weekly Dependency/Image Bumps)

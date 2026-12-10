@@ -1,0 +1,23 @@
+# 04 — Reliability and Dependability (`P1-05` R2 Gateway-Timeout Reservation and Live Staging-Cleanup Follow-Up)
+
+- **Run ID:** `20261210T123313Z-76d130a`
+- **Reviewed baseline:** `76d130a38cec6e752aa0714ad5e85b1d5e0421ac` (prior baseline `1b29eb0`)
+- **Scope and limits:** the provider-write outcome classification, quota reservation and discard settlement for an R2 gateway timeout, and cross-process staging cleanup ordering. Delivery semantics are the existing at-least-once retry with a conditional `PUT`; no exactly-once claim is made. Live R2 behavior is not exercised.
+
+## Checks Executed
+
+| Check | Evidence Type | Result | Evidence |
+| :---- | :---- | :---- | :---- |
+| Adapter maps an SDK-shaped `HTTP 504` (`S3ServiceException`, status only in `$metadata`) to `StorageUncertainWriteError`; `400`, `403`, `503` stay `StorageProviderRejectedError`; `412` stays `StoragePreconditionFailedError`; the sent command keeps `IfNoneMatch: '*'` and `x-amz-meta-sha256` | Vitest (`pnpm --filter @qa-evidence-hub/api exec vitest run src/evidence/r2-evidence-storage.adapter.spec.ts`, `4/4`) | `PASS` | `apps/api/src/evidence/r2-evidence-storage.adapter.spec.ts` |
+| Single upload attempt ending in a `504`: attempt `Uncertain` (`UNCERTAIN_WRITE`) and the exact `186`-byte reservation held before discard; discard keeps `DeletionPending` with `quotaReleased: false`; an empty `HEAD` with `settle_after` elapsed plus normal and forced reconciliation complete no deletion and issue no provider delete; the delayed write lands without `Ready`; cleanup removes the object and releases the reservation once; repeated and concurrent discards leave the row identical | PostgreSQL 19 integration with the real adapter over a simulated S3 client | `PASS` | `apps/api/test/evidence-upload-recovery.spec.ts` |
+| New upload that begins after live cleanup started keeps its staged `.part`; abandoned file removed in the same pass; upload resumes to `Ready` with the original bytes (unfiltered mutating `--json` CLI beside a live API sharing the database and staging directory, test-only barrier enforces the order) | Built CLI + PostgreSQL 19 (`node --test scripts/reconcile-evidence.test.mjs`, `3/3`) | `PASS` | `scripts/reconcile-evidence.test.mjs`, `scripts/reconcile-evidence.cleanup-barrier.mjs` |
+| Cleanup resolves ownership only after the directory scan, protects a lease created in between, and removes nothing when ownership cannot be resolved | Vitest units (`4` cases) | `PASS` | `apps/api/src/evidence/evidence.spec.ts` |
+| Regression of earlier fixes: late-write retention across restart and `--force-settle-orphaned` (`P105-RV-04`), read-only `--dry-run` with active staged upload (`P105-RV-05`), newer retry lease preserved when an expired attempt fails (`P105-RV-06`), quota enforcement | PostgreSQL 19 integration (`29/29`) | `PASS` | `apps/api/test/evidence-upload-recovery.spec.ts`, `apps/api/test/storage-quota.spec.ts` |
+
+## Findings
+
+- **`P105-RV-07` (confirmed defect, High, `resolved` locally):** a `504` was recorded `RejectedNoCommit`, released the reservation and let discard settle while the origin could still commit. Fixed in `r2-evidence-storage.adapter.ts`; Red/Green evidence in [12-test-assurance.md](./12-test-assurance.md).
+- **`P105-RV-08` (confirmed defect, Medium, `resolved` locally):** cleanup read leases before scanning the directory. Fixed in `multipart-upload.reader.ts` and `evidence.service.ts`.
+- **`VG-P105-02` (verification gap, Medium for real data, `open`):** `500`/`502`/`503` still map to a definite pre-commit rejection by code and existing tests. Whether R2 can commit a conditional `PUT` and then answer with one of those statuses is unproven; the underlying risk (the same early quota release as `P105-RV-07`) is unconfirmed. Smallest action: document or test R2's `PutObject` outcome guarantees in `P1-11` (`F03`), or treat every `5xx` as uncertain. Acceptance check: the contract suite records the result.
+- **`VG-P105-03` (verification gap, Low, `open`, hypothesis):** a retry of an already `Completed` operation stages its file without any lease (`retryUploadFromRequest`, `Completed` branch), so only the `30`-second completed window in `findProtectedTempOperationIds` protects it from another process's cleanup. The evidence is already `Ready` and the retry can be repeated. Smallest action: a two-instance test that retries a `Completed` operation older than `30 s` while a second instance cleans; fix only if it fails.
+- **`VG-P105-01` (verification gap, `open`, not rechecked):** live private R2 test-bucket contract suite, `Pending P1-11 (F03)`.
