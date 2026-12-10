@@ -3,6 +3,15 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import type { Readable } from 'node:stream';
+import {
+  DeleteObjectCommand,
+  HeadObjectCommand,
+  PutObjectCommand,
+  type PutObjectCommandInput,
+  S3ServiceException,
+  type S3Client,
+} from '@aws-sdk/client-s3';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 import pg from 'pg';
@@ -12,11 +21,12 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/app.setup';
 import { validateApiEnv } from '../src/config/env.validation';
-import { EVIDENCE_STORAGE_PORT } from '../src/evidence/evidence-storage.port';
+import { EVIDENCE_STORAGE_PORT, type EvidenceStoragePort } from '../src/evidence/evidence-storage.port';
 import { EvidenceValidator } from '../src/evidence/evidence-validator';
 import { EvidenceService } from '../src/evidence/evidence.service';
 import { FakeEvidenceStorageAdapter } from '../src/evidence/fake-evidence-storage.adapter';
 import {
+  R2EvidenceStorageAdapter,
   StoragePreconditionFailedError,
   StorageProviderRejectedError,
   StorageUncertainWriteError,
@@ -77,6 +87,88 @@ function runCli(
   });
 }
 
+interface SimulatedR2Object {
+  readonly bytes: Buffer;
+  readonly sha256: string;
+  readonly etag: string;
+}
+
+// In-memory stand-in for the S3 transport under R2EvidenceStorageAdapter. The conditional PUT is answered with the
+// error the AWS SDK raises for an HTTP 504 while the origin keeps writing: the object only appears once
+// landDelayedWrite() runs, and HEAD reports 404 until then.
+class SimulatedR2Bucket {
+  public readonly putInputs: PutObjectCommandInput[] = [];
+  public deleteCalls = 0;
+  private readonly objects = new Map<string, SimulatedR2Object>();
+  private delayedWrite: { readonly key: string; readonly object: SimulatedR2Object } | null = null;
+
+  public readonly client = {
+    send: (command: unknown): Promise<unknown> => this.dispatch(command),
+    destroy: (): void => undefined,
+  } as unknown as Pick<S3Client, 'send' | 'destroy'>;
+
+  public objectKeys(): string[] {
+    return [...this.objects.keys()].sort();
+  }
+
+  public landDelayedWrite(): string {
+    const pending = this.delayedWrite;
+    if (!pending) {
+      throw new Error('No delayed write is pending in the simulated bucket.');
+    }
+    this.delayedWrite = null;
+    this.objects.set(pending.key, pending.object);
+    return pending.key;
+  }
+
+  private async dispatch(command: unknown): Promise<unknown> {
+    if (command instanceof PutObjectCommand) {
+      const input = command.input;
+      this.putInputs.push(input);
+      const chunks: Buffer[] = [];
+      for await (const chunk of input.Body as Readable) {
+        chunks.push(Buffer.from(chunk as Uint8Array));
+      }
+      this.delayedWrite = {
+        key: input.Key ?? '',
+        object: {
+          bytes: Buffer.concat(chunks),
+          sha256: input.Metadata?.sha256 ?? '',
+          etag: `"simulated-${crypto.randomUUID()}"`,
+        },
+      };
+      throw new S3ServiceException({
+        name: 'Unknown',
+        message: 'UnknownError',
+        $fault: 'server',
+        $metadata: { httpStatusCode: 504 },
+      });
+    }
+    if (command instanceof HeadObjectCommand) {
+      const object = this.objects.get(command.input.Key ?? '');
+      if (!object) {
+        throw new S3ServiceException({
+          name: 'NotFound',
+          message: 'NotFound',
+          $fault: 'client',
+          $metadata: { httpStatusCode: 404 },
+        });
+      }
+      return {
+        ContentLength: object.bytes.length,
+        Metadata: { sha256: object.sha256 },
+        ETag: object.etag,
+      };
+    }
+    if (command instanceof DeleteObjectCommand) {
+      this.deleteCalls += 1;
+      this.objects.delete(command.input.Key ?? '');
+      return {};
+    }
+    throw new Error('Unsupported command for the simulated R2 bucket.');
+  }
+}
+
 describe('evidence-upload-recovery integration (P1-05 AC02 & AC07)', () => {
   let databaseUrl: string;
   let tmpRoot: string;
@@ -90,6 +182,7 @@ describe('evidence-upload-recovery integration (P1-05 AC02 & AC07)', () => {
 
   async function createIsolatedApp(
     overrides: Record<string, string> = {},
+    storageOverride?: EvidenceStoragePort,
   ): Promise<NestExpressApplication> {
     const env = validateApiEnv({
       NODE_ENV: 'test',
@@ -105,9 +198,13 @@ describe('evidence-upload-recovery integration (P1-05 AC02 & AC07)', () => {
       ...overrides,
     });
 
-    const moduleRef = await Test.createTestingModule({
+    const moduleBuilder = Test.createTestingModule({
       imports: [AppModule.register(env)],
-    }).compile();
+    });
+    if (storageOverride) {
+      moduleBuilder.overrideProvider(EVIDENCE_STORAGE_PORT).useValue(storageOverride);
+    }
+    const moduleRef = await moduleBuilder.compile();
 
     const nextApp = moduleRef.createNestApplication<NestExpressApplication>();
     configureApp(nextApp, env, { mountSwaggerUi: false });
@@ -115,11 +212,14 @@ describe('evidence-upload-recovery integration (P1-05 AC02 & AC07)', () => {
     return nextApp;
   }
 
-  async function bootApp(overrides: Record<string, string> = {}): Promise<void> {
+  async function bootApp(
+    overrides: Record<string, string> = {},
+    storageOverride?: EvidenceStoragePort,
+  ): Promise<void> {
     if (app) {
       await app.close();
     }
-    app = await createIsolatedApp(overrides);
+    app = await createIsolatedApp(overrides, storageOverride);
   }
 
   async function setupAuthenticatedProject(): Promise<{
@@ -1216,5 +1316,184 @@ describe('evidence-upload-recovery integration (P1-05 AC02 & AC07)', () => {
         await attemptBPromise.catch(() => null);
       }
     }
+  });
+
+  it('keeps the exact byte reservation after an R2 gateway timeout (HTTP 504) and never marks Ready while the late write is unsettled', async () => {
+    const bucket = new SimulatedR2Bucket();
+    await bootApp(
+      { EVIDENCE_UNCERTAIN_WRITE_SETTLE_MS: '80', EVIDENCE_DISCARD_AWAIT_INFLIGHT_MS: '20' },
+      new R2EvidenceStorageAdapter({
+        endpoint: 'https://synthetic-account.eu.r2.cloudflarestorage.com',
+        region: 'auto',
+        bucket: 'qaeh-private-test',
+        accessKeyId: 'synthetic-key-id',
+        secretAccessKey: 'synthetic-secret-key',
+        client: bucket.client,
+      }),
+    );
+    const { jar, csrfToken, ownerId, projectId } = await setupAuthenticatedProject();
+    const evidenceService = app.get(EvidenceService);
+    const actor = {
+      ownerId,
+      sessionId: 'gateway-timeout-check',
+      loginIdentifier: OWNER_LOGIN,
+      timezone: 'Europe/Bratislava',
+    };
+
+    const readAttempts = async (operationId: string) =>
+      (
+        await pgClient.query<{ generation: number; state: string; failure_code: string | null }>(
+          'SELECT "generation", "state"::text AS state, "failure_code" FROM "evidence_upload_attempts" WHERE "operation_id" = $1 ORDER BY "generation" ASC;',
+          [operationId],
+        )
+      ).rows;
+    const readOperation = async (operationId: string) =>
+      (
+        await pgClient.query<{
+          status: string;
+          evidence_state: string;
+          reserved_bytes: string;
+          completed_at: Date | null;
+          deleted_at: Date | null;
+          updated_at: Date;
+        }>(
+          `SELECT
+             op."status"::text AS status,
+             e."state"::text AS evidence_state,
+             op."reserved_bytes"::text AS reserved_bytes,
+             op."completed_at",
+             op."deleted_at",
+             op."updated_at"
+           FROM "evidence_upload_operations" op
+           JOIN "evidence" e ON e."id" = op."evidence_id"
+           WHERE op."id" = $1;`,
+          [operationId],
+        )
+      ).rows[0]!;
+    const discard = (operationId: string) =>
+      request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${operationId}/discard`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .send({});
+
+    // 1. One upload attempt ends in a gateway timeout: the write is Uncertain, so the exact reservation stays held.
+    const uploadRes = await request(app.getHttpServer())
+      .post('/api/v1/evidence')
+      .set('Origin', APP_ORIGIN)
+      .set('Cookie', cookieHeader(jar))
+      .set('X-CSRF-Token', csrfToken)
+      .field('projectId', projectId)
+      .field('title', 'R2 gateway timeout')
+      .attach('file', validPng, { filename: 'gateway-timeout.png', contentType: 'image/png' });
+    expect(uploadRes.status).toBe(503);
+    expect(uploadRes.body.code).toBe('STORAGE_UNAVAILABLE');
+    const opId = uploadRes.body.operationId as string;
+    const evidenceId = uploadRes.body.evidenceId as string;
+    expect(bucket.putInputs).toHaveLength(1);
+    expect(bucket.putInputs[0]).toMatchObject({ Key: `evidence/${opId}`, IfNoneMatch: '*' });
+
+    // Soft so a regression reports the attempt outcome and the released reservation together.
+    expect.soft(await readAttempts(opId)).toEqual([
+      { generation: 1, state: 'Uncertain', failure_code: 'UNCERTAIN_WRITE' },
+    ]);
+    expect.soft(await readOperation(opId)).toMatchObject({
+      status: 'Failed',
+      evidence_state: 'Failed',
+      reserved_bytes: String(validPng.length),
+      completed_at: null,
+    });
+    expect.soft(await evidenceService.getOwnerQuotaSnapshot(actor)).toMatchObject({
+      usedBytes: 0,
+      reservedBytes: validPng.length,
+    });
+    expect(uploadRes.body.message).toMatch(/uncertain/i);
+
+    // 2. Discard keeps DeletionPending and the same reservation.
+    const discardRes = await discard(opId);
+    expect(discardRes.status).toBe(200);
+    expect(discardRes.body).toMatchObject({ evidenceId, state: 'DeletionPending', quotaReleased: false });
+    expect(await readOperation(opId)).toMatchObject({
+      status: 'DeletionPending',
+      evidence_state: 'DeletionPending',
+      reserved_bytes: String(validPng.length),
+    });
+    expect((await readAttempts(opId)).map((attempt) => attempt.state)).toEqual(['Uncertain']);
+
+    // 3. HEAD returns nothing and settle_after has passed: normal and forced reconciliation still wait for proof.
+    let settleAfterElapsed = false;
+    for (let i = 0; i < 40 && !settleAfterElapsed; i += 1) {
+      const check = await pgClient.query<{ elapsed: boolean }>(
+        'SELECT (CURRENT_TIMESTAMP >= "settle_after") AS elapsed FROM "evidence_upload_attempts" WHERE "operation_id" = $1;',
+        [opId],
+      );
+      settleAfterElapsed = check.rows[0]?.elapsed === true;
+      if (!settleAfterElapsed) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    }
+    expect(settleAfterElapsed).toBe(true);
+    expect(bucket.objectKeys()).toEqual([]);
+
+    const normalReconcile = await evidenceService.reconcileUnresolvedOperations(actor);
+    expect(normalReconcile.completedDeletions).toEqual([]);
+    expect(normalReconcile.deferredUncertain).toContain(opId);
+    const forcedReconcile = await evidenceService.reconcileUnresolvedOperations(actor, {
+      forceSettleOrphaned: true,
+    });
+    expect(forcedReconcile.completedDeletions).toEqual([]);
+    expect(forcedReconcile.deferredUncertain).toContain(opId);
+    expect(bucket.deleteCalls).toBe(0);
+    expect(await readOperation(opId)).toMatchObject({
+      status: 'DeletionPending',
+      evidence_state: 'DeletionPending',
+      reserved_bytes: String(validPng.length),
+    });
+    expect(await evidenceService.getOwnerQuotaSnapshot(actor)).toMatchObject({
+      usedBytes: 0,
+      reservedBytes: validPng.length,
+    });
+
+    // 4. The delayed write lands: the evidence stays DeletionPending and its bytes stay unreachable.
+    expect(bucket.landDelayedWrite()).toBe(`evidence/${opId}`);
+    expect(bucket.objectKeys()).toEqual([`evidence/${opId}`]);
+    expect(await readOperation(opId)).toMatchObject({
+      status: 'DeletionPending',
+      evidence_state: 'DeletionPending',
+      completed_at: null,
+    });
+    const deniedContent = await request(app.getHttpServer())
+      .get(`/api/v1/evidence/${evidenceId}/content`)
+      .set('Cookie', cookieHeader(jar));
+    expect(deniedContent.status).toBe(404);
+
+    // 5. Cleanup observes the committed single write, removes the object, and only then releases the reservation.
+    const cleanup = await evidenceService.reconcileUnresolvedOperations(actor, { operationId: opId });
+    expect(cleanup.finalizedReady).toEqual([]);
+    expect(cleanup.completedDeletions).toEqual([opId]);
+    expect(bucket.objectKeys()).toEqual([]);
+    expect(bucket.deleteCalls).toBeGreaterThanOrEqual(1);
+    const settled = await readOperation(opId);
+    expect(settled).toMatchObject({
+      status: 'Deleted',
+      evidence_state: 'Deleted',
+      reserved_bytes: '0',
+      completed_at: null,
+    });
+    expect(settled.deleted_at).not.toBeNull();
+    expect((await readAttempts(opId)).map((attempt) => attempt.state)).toEqual(['Committed']);
+
+    // 6. Repeated discard stays Deleted without touching the settled row again, so the quota is released exactly once.
+    const repeatedDiscards = [await discard(opId), ...(await Promise.all([discard(opId), discard(opId)]))];
+    for (const repeated of repeatedDiscards) {
+      expect(repeated.status).toBe(200);
+      expect(repeated.body).toMatchObject({ evidenceId, state: 'Deleted', quotaReleased: true });
+    }
+    expect(await readOperation(opId)).toEqual(settled);
+    expect(await evidenceService.getOwnerQuotaSnapshot(actor)).toMatchObject({
+      usedBytes: 0,
+      reservedBytes: 0,
+    });
   });
 });

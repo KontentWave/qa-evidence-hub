@@ -31,6 +31,17 @@ export interface ReadMultipartOptions {
   readonly operationId?: string;
 }
 
+export type ProtectedOperationIdsResolver = () => Promise<ReadonlySet<string>>;
+
+export class StagedUploadOwnershipUnresolvedError extends Error {
+  constructor(cause: unknown) {
+    super('Upload ownership could not be resolved; staged files were left for a later cleanup pass.', {
+      cause,
+    });
+    this.name = 'StagedUploadOwnershipUnresolvedError';
+  }
+}
+
 const STAGED_OPERATION_TEMP_FILE_REGEX =
   /^upload-([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})-[0-9a-f-]+\.part$/i;
 
@@ -83,14 +94,23 @@ export class TempUploadManager {
     await fsPromises.chmod(this.tempDir, 0o700).catch(() => undefined);
   }
 
+  // Another process creates an upload's lease before it stages the file, so a resolver evaluated after the scan covers
+  // every file the scan returned. When ownership cannot be resolved nothing is removed and the error is raised.
   public async cleanupOrphanedFiles(
-    protectedOperationIds: ReadonlySet<string> = new Set(),
+    protectedOperationIds: ReadonlySet<string> | ProtectedOperationIdsResolver = new Set(),
   ): Promise<number> {
     await this.ensurePrivateDir();
-    const protectedLower = new Set(
-      [...protectedOperationIds].map((operationId) => operationId.toLowerCase()),
-    );
     const entries = await fsPromises.readdir(this.tempDir, { withFileTypes: true });
+    let protectedLower: ReadonlySet<string>;
+    try {
+      const resolved =
+        typeof protectedOperationIds === 'function'
+          ? await protectedOperationIds()
+          : protectedOperationIds;
+      protectedLower = new Set([...resolved].map((operationId) => operationId.toLowerCase()));
+    } catch (error: unknown) {
+      throw new StagedUploadOwnershipUnresolvedError(error);
+    }
     let removed = 0;
     for (const entry of entries) {
       if (!entry.isFile()) {
