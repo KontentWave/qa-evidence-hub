@@ -19,6 +19,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Updated `.github/docs/runbook.md` §7 (provider outcome classification, scan-then-resolve staging cleanup, uncertain-ownership behavior, residual retry-of-`Completed` gap `VG-P105-03`) and `.github/docs/adr/004-private-r2-evidence-storage.md`; live private R2 verification of `500`/`502`/`504` behavior remains in `P1-11` / `F03` (`VG-P105-02`).
 
+### Security
+
+- Recorded owner-approved, `postgres`-only, target/package/installedVersion/CVE-pinned 30-day (`2026-12-10` -> `2027-01-09`) container scan exceptions in `scripts/container-scan-exceptions.json` and `.github/docs/runbook.md` §4 for `CVE-2026-53613` (util-linux `mount` time-of-check/time-of-use; `bsdutils` `@ 1:2.38.1-5+deb12u3`, `libblkid1`, `libfdisk1`, `libmount1`, `libsmartcols1`, `libuuid1`, `mount`, `util-linux`, `util-linux-extra` `@ 2.38.1-5+deb12u3`) and `CVE-2026-136270` (glibc `OUTPUT_CHARSET` not sanitized for `AT_SECURE` programs; `libc-bin`, `libc-l10n`, `libc6`, `locales` `@ 2.36-9+deb12u14`) in the unmodified third-party `postgres:19-bookworm` image (`92b3746`, finding `P105-RV-09`). The upstream tag and its `debian:bookworm-slim` base were unchanged when rechecked on `2026-12-10`, so no rebuilt image could be adopted; the exceptions are removed once upstream ships `util-linux 2.38.1-5+deb12u4` and `glibc 2.36-9+deb12u15`. The earlier `postgres` exceptions (`libpam*` `2026-12-27`, `libzstd1`/`zstd` `2026-12-28`, `zlib1g` `2026-12-29`) were not extended and expire first; recorded in audit run [20261210T151759Z-92b3746](./audit/20261210T151759Z-92b3746/README.md).
+
 ## [0.5.2] - 2026-12-07
 
 ### Changed (Dependabot Grouping & Weekly Dependency/Image Bumps)
