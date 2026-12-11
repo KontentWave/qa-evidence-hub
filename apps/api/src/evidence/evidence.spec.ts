@@ -18,7 +18,11 @@ import type { EvidenceStoragePort } from './evidence-storage.port';
 import { EvidenceValidator } from './evidence-validator';
 import { EvidenceService } from './evidence.service';
 import { FakeEvidenceStorageAdapter } from './fake-evidence-storage.adapter';
-import { readSingleFileMultipartRequest, TempUploadManager } from './multipart-upload.reader';
+import {
+  readSingleFileMultipartRequest,
+  StagedUploadOwnershipUnresolvedError,
+  TempUploadManager,
+} from './multipart-upload.reader';
 import {
   StorageObjectNotFoundError,
   StoragePreconditionFailedError,
@@ -1383,4 +1387,127 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
     void StorageObjectNotFoundError;
     service.onModuleDestroy();
   }, 15_000);
+
+  describe('staged-upload ownership during cleanup', () => {
+    const stagedName = (operationId: string) =>
+      `upload-${operationId}-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.part`;
+    const ABANDONED_OPERATION_ID = '99999999-8888-4777-8666-555555555555';
+    const LATE_OPERATION_ID = '12121212-3434-4565-8787-909090909090';
+
+    function buildStartupCleanupHarness(name: string) {
+      const tempDir = path.join(tmpRoot, `${name}-tmp`);
+      const fakeDir = path.join(tmpRoot, `${name}-fake`);
+      const env = validateApiEnv({
+        NODE_ENV: 'test',
+        DATABASE_URL: 'postgresql://qaeh:synthetic@localhost:5432/qaeh',
+        TRUST_PROXY: 'false',
+        APP_ORIGIN: 'http://127.0.0.1:8080',
+        EVIDENCE_STORAGE_PROVIDER: 'fake',
+        EVIDENCE_FAKE_STORAGE_DIR: fakeDir,
+        EVIDENCE_TEMP_DIR: tempDir,
+      });
+      const tempManager = new TempUploadManager(tempDir, env.evidenceTempMaxBytes);
+      const leasedOperationIds = new Set<string>();
+      const queryRaw = vi.fn(async () => [...leasedOperationIds].map((id) => ({ id })));
+      const service = new EvidenceService(
+        {
+          client: { $queryRaw: queryRaw, $executeRaw: vi.fn(async () => 0) },
+        } as unknown as PrismaService,
+        new FakeEvidenceStorageAdapter({ storageDir: fakeDir }),
+        new EvidenceValidator(),
+        tempManager,
+        env,
+      );
+      return { tempDir, tempManager, leasedOperationIds, queryRaw, service };
+    }
+
+    it('resolves ownership only after scanning the directory and removes nothing when ownership cannot be resolved', async () => {
+      const tempDir = path.join(tmpRoot, 'ownership-order-tmp');
+      const manager = new TempUploadManager(tempDir, 1024);
+      await manager.ensurePrivateDir();
+      const lateName = stagedName(LATE_OPERATION_ID);
+      await fs.writeFile(path.join(tempDir, stagedName(ABANDONED_OPERATION_ID)), 'abandoned');
+
+      // A file staged while ownership is being resolved was not in the scan, so it cannot be judged abandoned.
+      expect(
+        await manager.cleanupOrphanedFiles(async () => {
+          await fs.writeFile(path.join(tempDir, lateName), 'staged during resolution');
+          return new Set<string>();
+        }),
+      ).toBe(1);
+      expect(await fs.readdir(tempDir)).toEqual([lateName]);
+
+      // Unknown ownership leaves every file, including unparseable names, for a later pass.
+      await fs.writeFile(path.join(tempDir, 'orphan.part'), 'leftover');
+      await expect(
+        manager.cleanupOrphanedFiles(async () => {
+          throw new Error('lease view unavailable');
+        }),
+      ).rejects.toBeInstanceOf(StagedUploadOwnershipUnresolvedError);
+      expect((await fs.readdir(tempDir)).sort()).toEqual([lateName, 'orphan.part'].sort());
+
+      // A resolved lease view still protects its operation while other files are removed.
+      expect(
+        await manager.cleanupOrphanedFiles(async () => new Set([LATE_OPERATION_ID.toUpperCase()])),
+      ).toBe(1);
+      expect(await fs.readdir(tempDir)).toEqual([lateName]);
+    });
+
+    it('startup cleanup keeps a staged upload that begins after cleanup started and still removes abandoned files', async () => {
+      const { tempDir, tempManager, leasedOperationIds, service } =
+        buildStartupCleanupHarness('startup-race');
+      await tempManager.ensurePrivateDir();
+      const lateName = stagedName(LATE_OPERATION_ID);
+      await fs.writeFile(path.join(tempDir, stagedName(ABANDONED_OPERATION_ID)), 'abandoned');
+
+      const runCleanup = tempManager.cleanupOrphanedFiles.bind(tempManager);
+      const cleanupSpy = vi
+        .spyOn(tempManager, 'cleanupOrphanedFiles')
+        .mockImplementationOnce(async (...args) => {
+          // Another process starts an upload while cleanup is under way: lease row first, then the staged file.
+          leasedOperationIds.add(LATE_OPERATION_ID);
+          await fs.writeFile(path.join(tempDir, lateName), 'in-flight bytes');
+          return runCleanup(...args);
+        });
+      try {
+        await service.onModuleInit();
+      } finally {
+        cleanupSpy.mockRestore();
+      }
+
+      expect(await fs.readdir(tempDir)).toEqual([lateName]);
+      expect(await fs.readFile(path.join(tempDir, lateName), 'utf8')).toBe('in-flight bytes');
+    });
+
+    it('startup cleanup leaves every staged file when the lease view cannot be read', async () => {
+      const { tempDir, tempManager, queryRaw, service } = buildStartupCleanupHarness('startup-blind');
+      await tempManager.ensurePrivateDir();
+      const stagedFiles = [
+        stagedName(ABANDONED_OPERATION_ID),
+        stagedName(LATE_OPERATION_ID),
+        'orphan.part',
+      ].sort();
+      for (const name of stagedFiles) {
+        await fs.writeFile(path.join(tempDir, name), 'staged');
+      }
+
+      queryRaw.mockRejectedValueOnce(new Error('connection refused'));
+      await service.onModuleInit();
+
+      expect((await fs.readdir(tempDir)).sort()).toEqual(stagedFiles);
+    });
+
+    it('mutating reconciliation fails loudly instead of reporting success when the lease view cannot be read', async () => {
+      const { tempDir, tempManager, queryRaw, service } = buildStartupCleanupHarness('reconcile-blind');
+      await tempManager.ensurePrivateDir();
+      await fs.writeFile(path.join(tempDir, stagedName(ABANDONED_OPERATION_ID)), 'staged');
+
+      queryRaw.mockRejectedValueOnce(new Error('statement timeout'));
+      await expect(service.reconcileUnresolvedOperations(ACTOR)).rejects.toBeInstanceOf(
+        StagedUploadOwnershipUnresolvedError,
+      );
+
+      expect(await fs.readdir(tempDir)).toEqual([stagedName(ABANDONED_OPERATION_ID)]);
+    });
+  });
 });

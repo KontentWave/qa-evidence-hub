@@ -47,6 +47,7 @@ export interface R2StorageConfig {
 }
 
 const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/i;
+const HTTP_GATEWAY_TIMEOUT = 504;
 
 function extractS3ErrorInfo(error: unknown): {
   readonly statusCode: number | undefined;
@@ -134,6 +135,10 @@ export class R2EvidenceStorageAdapter implements EvidenceStoragePort {
       const info = extractS3ErrorInfo(error);
       if (info.statusCode === 412 || info.name === 'PreconditionFailed') {
         throw new StoragePreconditionFailedError();
+      }
+      // A gateway timeout only says the gateway stopped waiting; the origin may still commit the conditional PUT.
+      if (info.statusCode === HTTP_GATEWAY_TIMEOUT) {
+        throw new StorageUncertainWriteError();
       }
       if (info.statusCode !== undefined && info.statusCode >= 400 && info.statusCode <= 599) {
         throw new StorageProviderRejectedError();

@@ -16,10 +16,33 @@ const apiRequire = createRequire(path.join(apiDir, 'package.json'));
 const reconcileScript = path.join(repoRoot, 'scripts', 'reconcile-evidence.ts');
 const provisionScript = path.join(repoRoot, 'scripts', 'provision-owner.ts');
 const testDbScript = path.join(repoRoot, 'scripts', 'test-db.sh');
+const cleanupBarrierPreload = path.join(repoRoot, 'scripts', 'reconcile-evidence.cleanup-barrier.mjs');
+const tscBin = path.join(apiDir, 'node_modules', 'typescript', 'bin', 'tsc');
 
-function runReconcileCli(args, extraEnv = {}) {
+let apiBuild = null;
+function buildApiOnce() {
+  apiBuild ??= execFileAsync(process.execPath, [tscBin, '-p', 'tsconfig.build.json'], {
+    cwd: apiDir,
+  });
+  return apiBuild;
+}
+
+async function waitForFile(filePath, timeoutMs = 60_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await fs.access(filePath).then(() => true, () => false)) {
+      return;
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out waiting for ${path.basename(filePath)}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+function runReconcileCli(args, extraEnv = {}, nodeArgs = []) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [reconcileScript, ...args], {
+    const child = spawn(process.execPath, [...nodeArgs, reconcileScript, ...args], {
       cwd: repoRoot,
       env: { ...process.env, ...extraEnv },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -99,9 +122,9 @@ test('reconcile-evidence.ts prints usage on --help and rejects invalid flags or 
   assert.match(missingDb.stderr, /DATABASE_URL/);
 });
 
-test('built reconcile-evidence.ts keeps --dry-run read-only across startup and protects active staged uploads on mutating runs', async (t) => {
-  const tscBin = path.join(apiDir, 'node_modules', 'typescript', 'bin', 'tsc');
-  await execFileAsync(process.execPath, [tscBin, '-p', 'tsconfig.build.json'], { cwd: apiDir });
+// Boots the built API against a disposable PostgreSQL, a private staging directory and fake storage, and signs in.
+async function startCliHarness(t) {
+  await buildApiOnce();
 
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'qaeh-rec-cli-'));
   const tempUploadDir = path.join(tmpRoot, 'staging');
@@ -241,6 +264,41 @@ test('built reconcile-evidence.ts keeps --dry-run read-only across startup and p
 
   const validator = app.get(EvidenceValidator);
   const origValidate = validator.validateScreenshotFile.bind(validator);
+
+  return {
+    tmpRoot,
+    tempUploadDir,
+    fakeStorageDir,
+    databaseUrl,
+    pgClient,
+    appOrigin,
+    baseUrl,
+    jar,
+    csrfToken,
+    ownerId,
+    projectId,
+    validPng,
+    validator,
+    origValidate,
+  };
+}
+
+test('built reconcile-evidence.ts keeps --dry-run read-only across startup and protects active staged uploads on mutating runs', async (t) => {
+  const {
+    tempUploadDir,
+    fakeStorageDir,
+    databaseUrl,
+    pgClient,
+    appOrigin,
+    baseUrl,
+    jar,
+    csrfToken,
+    ownerId,
+    projectId,
+    validPng,
+    validator,
+    origValidate,
+  } = await startCliHarness(t);
 
   // 1. Pause synthetic upload #1 with staged bytes, seed an expired PreReceipt row, and run CLI with --dry-run --json.
   let notifyStaged1;
@@ -422,6 +480,143 @@ test('built reconcile-evidence.ts keeps --dry-run read-only across startup and p
     validator.validateScreenshotFile = origValidate;
     if (upload2Promise) {
       await upload2Promise.catch(() => null);
+    }
+  }
+});
+
+test('mutating reconcile-evidence.ts keeps a staged upload that begins after live cleanup started, removes abandoned files in the same pass, and lets the upload reach Ready', async (t) => {
+  const {
+    tmpRoot,
+    tempUploadDir,
+    fakeStorageDir,
+    databaseUrl,
+    appOrigin,
+    baseUrl,
+    jar,
+    csrfToken,
+    projectId,
+    validPng,
+    validator,
+    origValidate,
+  } = await startCliHarness(t);
+
+  // The CLI stops where staged-upload cleanup begins (before it scans the staging directory) until the test resumes it.
+  const barrierDir = path.join(tmpRoot, 'cleanup-barrier');
+  await fs.mkdir(barrierDir);
+  const cleanupStartedMarker = path.join(barrierDir, 'cleanup-started');
+  const resumeCleanupMarker = path.join(barrierDir, 'resume-cleanup');
+  const exists = (filePath) =>
+    fs.access(filePath).then(
+      () => true,
+      () => false,
+    );
+
+  // A genuinely abandoned upload: staged bytes whose operation no longer exists.
+  const abandonedPath = path.join(
+    tempUploadDir,
+    `upload-${crypto.randomUUID()}-${crypto.randomUUID()}.part`,
+  );
+  await fs.writeFile(abandonedPath, 'abandoned-partial-bytes', { mode: 0o600 });
+
+  let notifyStaged;
+  const stagedReached = new Promise((resolve) => {
+    notifyStaged = resolve;
+  });
+  let releaseUpload;
+  const gateUpload = new Promise((resolve) => {
+    releaseUpload = resolve;
+  });
+  let pauseNextValidation = true;
+  validator.validateScreenshotFile = async (filePath) => {
+    if (pauseNextValidation) {
+      pauseNextValidation = false;
+      notifyStaged(filePath);
+      await gateUpload;
+    }
+    return origValidate(filePath);
+  };
+
+  const form = new FormData();
+  form.append('projectId', projectId);
+  form.append('title', 'Upload that starts during live cleanup');
+  form.append('file', new Blob([validPng], { type: 'image/png' }), 'during-cleanup.png');
+
+  let cliPromise = null;
+  let uploadPromise = null;
+  try {
+    // 1. The unfiltered, mutating CLI starts cleanup and waits at the barrier.
+    cliPromise = runReconcileCli(
+      ['--json'],
+      {
+        NODE_ENV: 'test',
+        APP_ORIGIN: appOrigin,
+        DATABASE_URL: databaseUrl,
+        EVIDENCE_STORAGE_PROVIDER: 'fake',
+        EVIDENCE_FAKE_STORAGE_DIR: fakeStorageDir,
+        EVIDENCE_TEMP_DIR: tempUploadDir,
+        QAEH_TEST_CLEANUP_BARRIER_DIR: barrierDir,
+      },
+      ['--import', cleanupBarrierPreload],
+    );
+    await waitForFile(cleanupStartedMarker);
+
+    // 2. A new HTTP upload takes its lease and stages its file; its validation stays paused.
+    uploadPromise = fetch(`${baseUrl}/api/v1/evidence`, {
+      method: 'POST',
+      headers: {
+        origin: appOrigin,
+        cookie: cookieHeader(jar),
+        'x-csrf-token': csrfToken,
+      },
+      body: form,
+    });
+    const stagedPath = await Promise.race([
+      stagedReached,
+      uploadPromise.then((res) => {
+        throw new Error(`Upload ended with HTTP ${res.status} before its file was staged`);
+      }),
+    ]);
+    assert.equal(Buffer.compare(await fs.readFile(stagedPath), validPng), 0);
+
+    // 3. Cleanup resumes while that upload is mid-flight.
+    await fs.writeFile(resumeCleanupMarker, '');
+    const cliOut = await cliPromise;
+    assert.equal(cliOut.code, 0, `Expected exit 0, stderr=${cliOut.stderr}`);
+    const summary = JSON.parse(cliOut.stdout.trim());
+
+    assert.equal(
+      await exists(stagedPath),
+      true,
+      'The staged file of an upload that began after cleanup started must survive',
+    );
+    assert.equal(Buffer.compare(await fs.readFile(stagedPath), validPng), 0);
+    assert.equal(
+      await exists(abandonedPath),
+      false,
+      'A genuinely abandoned file must be removed in the same pass',
+    );
+    assert.equal(summary.cleanedTempFilesCount, 1);
+
+    // 4. The upload resumes and reaches Ready with the original bytes.
+    releaseUpload();
+    const uploadRes = await uploadPromise;
+    assert.equal(uploadRes.status, 201);
+    const uploaded = await uploadRes.json();
+    assert.equal(uploaded.state, 'Ready');
+    const content = await fetch(`${baseUrl}/api/v1/evidence/${uploaded.id}/content`, {
+      headers: { cookie: cookieHeader(jar) },
+    });
+    assert.equal(content.status, 200);
+    assert.equal(Buffer.compare(Buffer.from(await content.arrayBuffer()), validPng), 0);
+  } finally {
+    releaseUpload();
+    await fs.writeFile(resumeCleanupMarker, '').catch(() => undefined);
+    validator.validateScreenshotFile = origValidate;
+    if (uploadPromise) {
+      await uploadPromise.catch(() => null);
+    }
+    if (cliPromise) {
+      await cliPromise.catch(() => null);
     }
   }
 });

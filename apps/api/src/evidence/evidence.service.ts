@@ -49,6 +49,7 @@ import { EvidenceValidator } from './evidence-validator';
 import {
   MAX_MULTIPART_ENVELOPE_BYTES,
   readSingleFileMultipartRequest,
+  StagedUploadOwnershipUnresolvedError,
   TempUploadManager,
 } from './multipart-upload.reader';
 import {
@@ -326,15 +327,21 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
     if (this.moduleOptions?.runStartupCleanup === false) {
       return;
     }
-    const protectedOperationIds = await this.findProtectedTempOperationIds().catch(
-      () => new Set<string>(),
-    );
-    await this.tempManager.cleanupOrphanedFiles(protectedOperationIds);
+    await this.cleanupStagedUploads().catch((error: unknown) => {
+      // Startup must not fail because upload ownership is unknown; the files wait for a later pass.
+      if (!(error instanceof StagedUploadOwnershipUnresolvedError)) {
+        throw error;
+      }
+    });
     await this.prismaService.client.$executeRaw`
       DELETE FROM "evidence_upload_operations"
       WHERE "status" = 'PreReceipt'
         AND "lease_expires_at" <= CURRENT_TIMESTAMP
     `.catch(() => undefined);
+  }
+
+  private cleanupStagedUploads(): Promise<number> {
+    return this.tempManager.cleanupOrphanedFiles(() => this.findProtectedTempOperationIds());
   }
 
   private hasLocalInflightAttempt(operationId: string): boolean {
@@ -2369,8 +2376,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           `;
       prunedPreReceiptCount = Number(pruned);
       if (!filterOperationId) {
-        const protectedOperationIds = await this.findProtectedTempOperationIds();
-        cleanedTempFilesCount = await this.tempManager.cleanupOrphanedFiles(protectedOperationIds);
+        cleanedTempFilesCount = await this.cleanupStagedUploads();
       }
     }
 

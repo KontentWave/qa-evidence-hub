@@ -1,0 +1,20 @@
+# 12 — Test Assurance and Validation Quality (`P1-05` R2 Gateway-Timeout Reservation and Live Staging-Cleanup Follow-Up)
+
+- **Run ID:** `20261210T123313Z-76d130a`
+- **Reviewed baseline:** `76d130a38cec6e752aa0714ad5e85b1d5e0421ac` (prior baseline `1b29eb0`)
+- **Scope and limits:** the new and changed tests, their Red -> Green history and the required local checks. A coverage percentage is reported but is not treated as proof; the live R2 provider and a multi-process Nginx deployment are not exercised.
+
+## Checks Executed
+
+| Check | Evidence Type | Result | Evidence |
+| :---- | :---- | :---- | :---- |
+| **Red** against unmodified `1b29eb0` production code (a worktree whose non-spec `apps/api/src` diff is empty, with the final test files overlaid): adapter spec `1` failed/`3` passed (`expected StorageProviderRejectedError ... to be an instance of StorageUncertainWriteError`); `evidence.spec.ts` staged-cleanup cases `4` failed (`protectedOperationIds is not iterable`, live file deleted, every file deleted with an unreadable lease view, missing error class); PostgreSQL 504 flow `1` failed (attempt `RejectedNoCommit`/`PROVIDER_REJECTED` vs `Uncertain`/`UNCERTAIN_WRITE`, `reserved_bytes` `"0"` vs `"186"`, quota `reservedBytes` `0` vs `186`, rejection message); CLI file `2` passed/`1` failed (`The staged file of an upload that began after cleanup started must survive`, `false !== true`) | Vitest, PostgreSQL 19, `node --test` | `FAIL` as expected (`exit 1` each) | `apps/api/src/evidence/r2-evidence-storage.adapter.spec.ts`, `apps/api/src/evidence/evidence.spec.ts`, `apps/api/test/evidence-upload-recovery.spec.ts`, `scripts/reconcile-evidence.test.mjs` |
+| **Green** at `76d130a`: the same tests pass (adapter `4/4`; `pnpm test` `125/125` = API `47` + web `21` + `node:test` `57`; CLI `3/3`; PostgreSQL integration `29/29`; BDD `22/22`; `f01-containers` `1/1`; Playwright `4/4`). The CLI file passes `3/3` again at `4f91389` | Local WSL2 + Docker | `PASS` | `pnpm test`, `pnpm test:integration`, `pnpm test:bdd:*`, `pnpm test:e2e:foundation` |
+| The injected S3 error has the real SDK shape (`S3ServiceException`, `name "Unknown"`, status only in `$metadata`), confirmed against a real `@aws-sdk/client-s3` `3.1184.0` response from a throwaway local HTTP `504` responder, so the real adapter mapping runs rather than a stub | Local probe (not committed) | `PASS` | `apps/api/test/evidence-upload-recovery.spec.ts` |
+| The cleanup race is ordered deterministically with file markers and a test-only `node --import` preload (no sleeps): cleanup start, then HTTP upload staging, then cleanup resume; the test fails fast with the HTTP status if the upload ends before staging, and every barrier is bounded by `60 s` | Static + `node --test` | `PASS` | `scripts/reconcile-evidence.test.mjs`, `scripts/reconcile-evidence.cleanup-barrier.mjs` |
+| `>= 80%` V8 gate: `92.86%` lines (`1456/1568`) and `86.58%` branches (`903/1043`) across `15` files; `evidence.service.ts` `88.79%`/`81.44%`, `multipart-upload.reader.ts` `92.57%`/`84.88%` | `pnpm test:coverage` | `PASS` | `pnpm test:coverage` output (the generated `apps/api/coverage/service-coverage-gate.json` is not committed) |
+| Retained tests: existing read-only `--dry-run` CLI test, retry-generation test (`preserves newer retry lease and reservation ...`), late-write retention tests | `node --test` + PostgreSQL 19 | `PASS` | `scripts/reconcile-evidence.test.mjs`, `apps/api/test/evidence-upload-recovery.spec.ts`, `apps/api/test/storage-quota.spec.ts` |
+
+## Findings
+
+None for test quality. Limits: the PostgreSQL 504 flow uses an in-memory S3 transport, so it proves the adapter mapping and the service/database behavior but not R2 itself (`VG-P105-01`, `VG-P105-02`); startup-cleanup unit cases mock Prisma, while the CLI test covers the real database and process boundary. `VG-P105-03` (lease-less retry of a `Completed` operation) has no test yet; its smallest verification is described in [04-reliability-dependability.md](./04-reliability-dependability.md).

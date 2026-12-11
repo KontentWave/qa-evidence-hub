@@ -3,7 +3,13 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
+import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  HeadObjectCommand,
+  PutObjectCommand,
+  S3ServiceException,
+} from '@aws-sdk/client-s3';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { FakeEvidenceStorageAdapter } from './fake-evidence-storage.adapter';
 import {
@@ -129,6 +135,67 @@ describe('R2EvidenceStorageAdapter and FakeEvidenceStorageAdapter (P1-05)', () =
         { byteSize: payload.length },
       ),
     ).rejects.toBeInstanceOf(StorageUncertainWriteError);
+  });
+
+  it('classifies an SDK-shaped HTTP 504 gateway timeout as an uncertain write while definite pre-commit rejections stay rejected', async () => {
+    const sendMock = vi.fn();
+    const adapter = new R2EvidenceStorageAdapter({
+      endpoint: 'https://synthetic-account.eu.r2.cloudflarestorage.com',
+      region: 'auto',
+      bucket: 'qaeh-private-test',
+      accessKeyId: 'synthetic-key-id',
+      secretAccessKey: 'synthetic-secret-key',
+      client: {
+        send: sendMock,
+        destroy: vi.fn(),
+      },
+    });
+
+    const payload = Buffer.from('png-bytes-unchanged');
+    const sha256 = crypto.createHash('sha256').update(payload).digest('hex');
+    const storageKey = 'evidence/55555555-6666-4777-8888-999999999999';
+    const putOnce = () =>
+      adapter.putOnce(storageKey, Readable.from(payload), 'image/png', sha256, {
+        byteSize: payload.length,
+      });
+    // Mirrors what @aws-sdk/client-s3 surfaces for a non-XML gateway response: name "Unknown", status only in $metadata.
+    const sdkError = (httpStatusCode: number, name: string, message: string) =>
+      new S3ServiceException({
+        name,
+        message,
+        $fault: httpStatusCode >= 500 ? 'server' : 'client',
+        $metadata: { httpStatusCode },
+      });
+
+    // The gateway stopped waiting, so the single conditional PUT may still commit at the origin later.
+    sendMock.mockRejectedValueOnce(sdkError(504, 'Unknown', 'UnknownError'));
+    const timeoutError = await putOnce().then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(timeoutError).toBeInstanceOf(StorageUncertainWriteError);
+    expect(timeoutError).not.toBeInstanceOf(StorageProviderRejectedError);
+    const sentCommand = sendMock.mock.calls[0]?.[0];
+    expect(sentCommand).toBeInstanceOf(PutObjectCommand);
+    expect(sentCommand.input).toMatchObject({
+      Key: storageKey,
+      IfNoneMatch: '*',
+      Metadata: { sha256 },
+    });
+
+    // Definite rejections before commit stay provider rejections.
+    for (const [status, name, message] of [
+      [400, 'InvalidDigest', 'The Content-MD5 or checksum value you specified is not valid'],
+      [403, 'AccessDenied', 'Access Denied'],
+      [503, 'ServiceUnavailable', 'ServiceUnavailable'],
+    ] as const) {
+      sendMock.mockRejectedValueOnce(sdkError(status, name, message));
+      await expect(putOnce()).rejects.toBeInstanceOf(StorageProviderRejectedError);
+    }
+
+    // 412 keeps its dedicated HEAD reconciliation path.
+    sendMock.mockRejectedValueOnce(sdkError(412, 'PreconditionFailed', 'PreconditionFailed'));
+    await expect(putOnce()).rejects.toBeInstanceOf(StoragePreconditionFailedError);
   });
 
   it('implements locate, read, and idempotent delete on R2EvidenceStorageAdapter', async () => {
