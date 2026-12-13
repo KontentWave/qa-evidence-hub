@@ -152,6 +152,10 @@ const UPLOAD_ALLOWED_FIELDS = new Set([
 ]);
 
 const RETRY_ALLOWED_FIELDS = new Set<string>();
+// A Completed operation cannot hold a lease (terminal consistency CHECK), so a retry of a completed upload marks its
+// staged file as live by moving updated_at past completed_at. Staged-upload cleanup in any process treats such an
+// operation as active while the mark is younger than this window; the retry renews it at least every quarter of it.
+const COMPLETED_RETRY_PROTECTION_MS = 60_000;
 const MAX_TAGS_COUNT = 20;
 const MAX_TAG_LENGTH = 100;
 const CANONICAL_UTC_MICROS_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
@@ -363,6 +367,11 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
       FROM "evidence_upload_operations"
       WHERE "lease_expires_at" > CURRENT_TIMESTAMP
          OR ("status" = 'Completed' AND "completed_at" > CURRENT_TIMESTAMP - interval '30 seconds')
+         OR (
+           "status" = 'Completed'
+           AND "updated_at" > "completed_at"
+           AND "updated_at" > CURRENT_TIMESTAMP - (${COMPLETED_RETRY_PROTECTION_MS} * interval '1 millisecond')
+         )
     `;
     if (Array.isArray(activeRows)) {
       for (const row of activeRows) {
@@ -389,15 +398,9 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
     operationId: string,
     generation: number,
   ): { stop: () => Promise<void> } {
-    let stopped = false;
-    let inflightTick: Promise<unknown> | null = null;
     const leaseMs = this.env.evidenceLeaseDurationMs;
-
-    const timer = setInterval(() => {
-      if (stopped || inflightTick) {
-        return;
-      }
-      inflightTick = this.prismaService.client.$executeRaw`
+    return this.startHeartbeat(
+      () => this.prismaService.client.$executeRaw`
         UPDATE "evidence_upload_operations"
         SET
           "lease_expires_at" = CURRENT_TIMESTAMP + (${leaseMs} * interval '1 millisecond'),
@@ -406,12 +409,46 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           AND "current_generation" = ${generation}
           AND "canceled_at" IS NULL
           AND "lease_expires_at" > CURRENT_TIMESTAMP
-      `
+      `,
+      this.env.evidenceLeaseHeartbeatMs,
+    );
+  }
+
+  // The mark is committed before the retry stages its file, just as a lease is for an unfinished operation, so a
+  // cleanup that lists the staging directory and then resolves ownership always sees it.
+  private async markCompletedRetryActive(
+    operationId: string,
+  ): Promise<{ stop: () => Promise<void> }> {
+    const touch = () => this.prismaService.client.$executeRaw`
+      UPDATE "evidence_upload_operations"
+      SET "updated_at" = CURRENT_TIMESTAMP
+      WHERE "id" = ${operationId}::uuid
+        AND "status" = 'Completed'
+    `;
+    await touch();
+    return this.startHeartbeat(
+      touch,
+      Math.min(this.env.evidenceLeaseHeartbeatMs, COMPLETED_RETRY_PROTECTION_MS / 4),
+    );
+  }
+
+  private startHeartbeat(
+    tick: () => Promise<unknown>,
+    intervalMs: number,
+  ): { stop: () => Promise<void> } {
+    let stopped = false;
+    let inflightTick: Promise<unknown> | null = null;
+
+    const timer = setInterval(() => {
+      if (stopped || inflightTick) {
+        return;
+      }
+      inflightTick = tick()
         .catch(() => undefined)
         .finally(() => {
           inflightTick = null;
         });
-    }, this.env.evidenceLeaseHeartbeatMs);
+    }, intervalMs);
     timer.unref();
 
     return {
@@ -828,32 +865,37 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
       existingOp.status === UploadOperationStatus.Completed &&
       existingOp.evidence.state === EvidenceState.Ready
     ) {
-      const receivedCompleted = await readSingleFileMultipartRequest(req, this.tempManager, {
-        allowedFields: RETRY_ALLOWED_FIELDS,
-        maxFileBytes: this.env.evidenceMaxBytes,
-        maxReservedBytes: this.env.evidenceMaxBytes,
-        operationId,
-      });
+      const activeMark = await this.markCompletedRetryActive(operationId);
       try {
-        const validated = await this.validator.validateScreenshotFile(
-          receivedCompleted.tempFilePath,
-        );
-        if (
-          validated.sha256 !== existingOp.validatedSha256 ||
-          validated.byteSize !== existingOp.validatedByteSize ||
-          validated.mimeType !== existingOp.validatedMimeType
-        ) {
-          throw new EvidenceOperationException({
-            status: HttpStatus.CONFLICT,
-            code: 'CONTENT_IDENTITY_MISMATCH',
-            message: 'Retried file does not match the original upload operation.',
-            operationId,
-            evidenceId: existingOp.evidence.id,
-          });
+        const receivedCompleted = await readSingleFileMultipartRequest(req, this.tempManager, {
+          allowedFields: RETRY_ALLOWED_FIELDS,
+          maxFileBytes: this.env.evidenceMaxBytes,
+          maxReservedBytes: this.env.evidenceMaxBytes,
+          operationId,
+        });
+        try {
+          const validated = await this.validator.validateScreenshotFile(
+            receivedCompleted.tempFilePath,
+          );
+          if (
+            validated.sha256 !== existingOp.validatedSha256 ||
+            validated.byteSize !== existingOp.validatedByteSize ||
+            validated.mimeType !== existingOp.validatedMimeType
+          ) {
+            throw new EvidenceOperationException({
+              status: HttpStatus.CONFLICT,
+              code: 'CONTENT_IDENTITY_MISMATCH',
+              message: 'Retried file does not match the original upload operation.',
+              operationId,
+              evidenceId: existingOp.evidence.id,
+            });
+          }
+          return toEvidenceDto(existingOp.evidence, null);
+        } finally {
+          await receivedCompleted.cleanup();
         }
-        return toEvidenceDto(existingOp.evidence, null);
       } finally {
-        await receivedCompleted.cleanup();
+        await activeMark.stop();
       }
     }
 

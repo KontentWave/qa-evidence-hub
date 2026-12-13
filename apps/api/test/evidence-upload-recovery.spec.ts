@@ -1509,4 +1509,125 @@ describe('evidence-upload-recovery integration (P1-05 AC02 & AC07)', () => {
     );
     expect(readyRows.rows[0]?.ready).toBe('0');
   });
+
+  it('renews the mark of a retry of a completed upload while it runs, so another instance leaves its staged file alone, and stops once the retry ends', async () => {
+    await bootApp({ EVIDENCE_LEASE_HEARTBEAT_MS: '50' });
+    const { jar, csrfToken, ownerId, projectId } = await setupAuthenticatedProject();
+    const uploaded = await request(app.getHttpServer())
+      .post('/api/v1/evidence')
+      .set('Origin', APP_ORIGIN)
+      .set('Cookie', cookieHeader(jar))
+      .set('X-CSRF-Token', csrfToken)
+      .field('projectId', projectId)
+      .field('title', 'Completed capture')
+      .attach('file', validPng, { filename: 'completed.png', contentType: 'image/png' });
+    expect(uploaded.status).toBe(201);
+    const evidenceId = uploaded.body.id as string;
+    const operationId = (
+      await pgClient.query<{ id: string }>(
+        'SELECT "id" FROM "evidence_upload_operations" WHERE "evidence_id" = $1;',
+        [evidenceId],
+      )
+    ).rows[0]!.id;
+    // Completed ten minutes ago: far outside the completed window and the protection window of a retry.
+    await pgClient.query(
+      `UPDATE "evidence_upload_operations"
+          SET "completed_at" = CURRENT_TIMESTAMP - interval '10 minutes',
+              "updated_at" = CURRENT_TIMESTAMP - interval '10 minutes'
+        WHERE "id" = $1;`,
+      [operationId],
+    );
+    const readUpdatedAtMs = async () =>
+      (
+        await pgClient.query<{ updated_at: Date }>(
+          'SELECT "updated_at" FROM "evidence_upload_operations" WHERE "id" = $1;',
+          [operationId],
+        )
+      ).rows[0]!.updated_at.getTime();
+    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    const actor = {
+      ownerId,
+      sessionId: 'completed-retry-mark-check',
+      loginIdentifier: OWNER_LOGIN,
+      timezone: 'Europe/Bratislava',
+    };
+
+    // The staging directory and database are shared with a second instance, which stands in for another process.
+    const otherInstance = await createIsolatedApp({ EVIDENCE_LEASE_HEARTBEAT_MS: '50' });
+    const validator = app.get(EvidenceValidator);
+    const originalValidate = validator.validateScreenshotFile.bind(validator);
+    let notifyStaged!: (filePath: string) => void;
+    const stagedReached = new Promise<string>((resolve) => {
+      notifyStaged = resolve;
+    });
+    let releaseValidation!: () => void;
+    const validationGate = new Promise<void>((resolve) => {
+      releaseValidation = resolve;
+    });
+    let paused = false;
+    validator.validateScreenshotFile = async (filePath: string) => {
+      if (!paused) {
+        paused = true;
+        notifyStaged(filePath);
+        await validationGate;
+      }
+      return originalValidate(filePath);
+    };
+
+    try {
+      const retryPromise = request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${operationId}/retry`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .attach('file', validPng, { filename: 'completed.png', contentType: 'image/png' })
+        .then((res) => res);
+      const stagedPath = await Promise.race([
+        stagedReached,
+        retryPromise.then((res) => {
+          throw new Error(`Retry ended with HTTP ${res.status} before its file was staged`);
+        }),
+      ]);
+
+      // While the retry runs its mark is renewed, and the other instance's cleanup keeps the staged file.
+      const firstMark = await readUpdatedAtMs();
+      let renewedMark = firstMark;
+      for (let i = 0; i < 60 && renewedMark === firstMark; i += 1) {
+        await sleep(50);
+        renewedMark = await readUpdatedAtMs();
+      }
+      expect(renewedMark).toBeGreaterThan(firstMark);
+      const duringRetry = await otherInstance
+        .get(EvidenceService)
+        .reconcileUnresolvedOperations(actor);
+      expect(duringRetry.cleanedTempFilesCount).toBe(0);
+      expect(Buffer.compare(await fs.readFile(stagedPath), validPng)).toBe(0);
+
+      releaseValidation();
+      const retryRes = await retryPromise;
+      expect(retryRes.status).toBe(200);
+      expect(retryRes.body.id).toBe(evidenceId);
+      expect(await fs.readdir(tempUploadDir)).toEqual([]);
+
+      // Once the retry ends nothing renews the mark, and an older mark protects nothing.
+      const endedMark = await readUpdatedAtMs();
+      await sleep(300);
+      expect(await readUpdatedAtMs()).toBe(endedMark);
+      const leftover = path.join(tempUploadDir, `upload-${operationId}-${crypto.randomUUID()}.part`);
+      await fs.writeFile(leftover, 'abandoned-partial-bytes', { mode: 0o600 });
+      await pgClient.query(
+        `UPDATE "evidence_upload_operations"
+            SET "updated_at" = CURRENT_TIMESTAMP - interval '2 minutes'
+          WHERE "id" = $1;`,
+        [operationId],
+      );
+      const afterRetry = await otherInstance.get(EvidenceService).reconcileUnresolvedOperations(actor);
+      expect(afterRetry.cleanedTempFilesCount).toBe(1);
+      expect(await fs.readdir(tempUploadDir)).toEqual([]);
+    } finally {
+      releaseValidation();
+      validator.validateScreenshotFile = originalValidate;
+      await otherInstance.close();
+    }
+  });
 });

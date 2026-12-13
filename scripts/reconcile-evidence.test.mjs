@@ -27,10 +27,17 @@ function buildApiOnce() {
   return apiBuild;
 }
 
+function fileExists(filePath) {
+  return fs.access(filePath).then(
+    () => true,
+    () => false,
+  );
+}
+
 async function waitForFile(filePath, timeoutMs = 60_000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    if (await fs.access(filePath).then(() => true, () => false)) {
+    if (await fileExists(filePath)) {
       return;
     }
     if (Date.now() > deadline) {
@@ -139,6 +146,9 @@ async function startCliHarness(t) {
   const { configureApp } = apiRequire(path.join(apiDir, 'dist/app.setup.js'));
   const { validateApiEnv } = apiRequire(path.join(apiDir, 'dist/config/env.validation.js'));
   const { EvidenceValidator } = apiRequire(path.join(apiDir, 'dist/evidence/evidence-validator.js'));
+  const { EVIDENCE_STORAGE_PORT } = apiRequire(
+    path.join(apiDir, 'dist/evidence/evidence-storage.port.js'),
+  );
 
   let databaseUrl = process.env.DATABASE_URL ?? '';
   let managedRunId = null;
@@ -264,6 +274,7 @@ async function startCliHarness(t) {
 
   const validator = app.get(EvidenceValidator);
   const origValidate = validator.validateScreenshotFile.bind(validator);
+  const storage = app.get(EVIDENCE_STORAGE_PORT);
 
   return {
     tmpRoot,
@@ -280,6 +291,7 @@ async function startCliHarness(t) {
     validPng,
     validator,
     origValidate,
+    storage,
   };
 }
 
@@ -617,6 +629,216 @@ test('mutating reconcile-evidence.ts keeps a staged upload that begins after liv
     }
     if (cliPromise) {
       await cliPromise.catch(() => null);
+    }
+  }
+});
+
+test('mutating reconcile-evidence.ts keeps the staged file of a retry of an upload completed a minute ago, removes the abandoned file of another inactive operation, and the retry returns the original Ready evidence with one quota charge and no second provider write', async (t) => {
+  const {
+    tempUploadDir,
+    fakeStorageDir,
+    databaseUrl,
+    pgClient,
+    appOrigin,
+    baseUrl,
+    jar,
+    csrfToken,
+    ownerId,
+    projectId,
+    validPng,
+    validator,
+    origValidate,
+    storage,
+  } = await startCliHarness(t);
+  const sharp = apiRequire('sharp');
+  const otherPng = await sharp({
+    create: { width: 52, height: 52, channels: 4, background: { r: 99, g: 11, b: 201, alpha: 1 } },
+  })
+    .png()
+    .toBuffer();
+
+  const authHeaders = { origin: appOrigin, cookie: cookieHeader(jar), 'x-csrf-token': csrfToken };
+  const uploadPng = async (title, bytes) => {
+    const form = new FormData();
+    form.append('projectId', projectId);
+    form.append('title', title);
+    form.append('file', new Blob([bytes], { type: 'image/png' }), `${title}.png`);
+    const res = await fetch(`${baseUrl}/api/v1/evidence`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: form,
+    });
+    assert.equal(res.status, 201);
+    const body = await res.json();
+    assert.equal(body.state, 'Ready');
+    const { rows } = await pgClient.query(
+      'SELECT "id" FROM "evidence_upload_operations" WHERE "evidence_id" = $1::uuid;',
+      [body.id],
+    );
+    return { evidenceId: body.id, operationId: rows[0].id };
+  };
+  const retryPng = (operationId, bytes) => {
+    const form = new FormData();
+    form.append('file', new Blob([bytes], { type: 'image/png' }), 'retry.png');
+    return fetch(`${baseUrl}/api/v1/evidence/operations/${operationId}/retry`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: form,
+    });
+  };
+
+  // 1. Two completed uploads, both finished a minute ago: neither is inside the 30-second completed window.
+  const original = await uploadPng('Original capture', validPng);
+  const other = await uploadPng('Other capture', otherPng);
+  await pgClient.query(
+    `UPDATE "evidence_upload_operations"
+        SET "completed_at" = CURRENT_TIMESTAMP - interval '1 minute',
+            "updated_at" = CURRENT_TIMESTAMP - interval '1 minute'
+      WHERE "id" = ANY($1::uuid[]);`,
+    [[original.operationId, other.operationId]],
+  );
+  const snapshot = async () => {
+    const operation = (
+      await pgClient.query(
+        `SELECT "status"::text AS status, "reserved_bytes"::text AS reserved_bytes,
+                "lease_expires_at", "completed_at", "current_generation"
+           FROM "evidence_upload_operations" WHERE "id" = $1::uuid;`,
+        [original.operationId],
+      )
+    ).rows[0];
+    const attempts = (
+      await pgClient.query(
+        'SELECT COUNT(*)::int AS count FROM "evidence_upload_attempts" WHERE "operation_id" = $1::uuid;',
+        [original.operationId],
+      )
+    ).rows[0].count;
+    const totals = (
+      await pgClient.query(
+        `SELECT
+           (SELECT COALESCE(SUM("byte_size"), 0) FROM "evidence"
+             WHERE "created_by" = $1::uuid AND "state" = 'Ready')::text AS used_bytes,
+           (SELECT COALESCE(SUM("reserved_bytes"), 0) FROM "evidence_upload_operations"
+             WHERE "owner_id" = $1::uuid)::text AS reserved_bytes,
+           (SELECT COUNT(*) FROM "evidence")::int AS evidence_rows;`,
+        [ownerId],
+      )
+    ).rows[0];
+    return {
+      operation,
+      attempts,
+      totals,
+      providerPutCalls: storage.getStatsForTest().putCalls,
+      storedKeys: await storage.listStoredKeysForTest(),
+    };
+  };
+  const before = await snapshot();
+  assert.equal(before.operation.status, 'Completed');
+  assert.deepEqual(before.totals, {
+    used_bytes: String(validPng.length + otherPng.length),
+    reserved_bytes: '0',
+    evidence_rows: 2,
+  });
+  assert.equal(before.providerPutCalls, 2);
+
+  // Staged bytes left behind by an earlier retry of the other operation, which nobody is working on any more.
+  const abandonedPath = path.join(
+    tempUploadDir,
+    `upload-${other.operationId}-${crypto.randomUUID()}.part`,
+  );
+  await fs.writeFile(abandonedPath, 'abandoned-partial-bytes', { mode: 0o600 });
+
+  let notifyStaged;
+  const stagedReached = new Promise((resolve) => {
+    notifyStaged = resolve;
+  });
+  let releaseValidation;
+  const gateValidation = new Promise((resolve) => {
+    releaseValidation = resolve;
+  });
+  let pauseNextValidation = true;
+  validator.validateScreenshotFile = async (filePath) => {
+    if (pauseNextValidation) {
+      pauseNextValidation = false;
+      notifyStaged(filePath);
+      await gateValidation;
+    }
+    return origValidate(filePath);
+  };
+  const cliEnv = {
+    NODE_ENV: 'test',
+    APP_ORIGIN: appOrigin,
+    DATABASE_URL: databaseUrl,
+    EVIDENCE_STORAGE_PROVIDER: 'fake',
+    EVIDENCE_FAKE_STORAGE_DIR: fakeStorageDir,
+    EVIDENCE_TEMP_DIR: tempUploadDir,
+  };
+
+  let retryPromise = null;
+  try {
+    // 2. The owner retries the identical bytes; the retry's file is staged and its validation stays paused.
+    retryPromise = retryPng(original.operationId, validPng);
+    const stagedPath = await Promise.race([
+      stagedReached,
+      retryPromise.then((res) => {
+        throw new Error(`Retry ended with HTTP ${res.status} before its file was staged`);
+      }),
+    ]);
+    assert.match(path.basename(stagedPath), new RegExp(`^upload-${original.operationId}-`));
+    assert.equal(Buffer.compare(await fs.readFile(stagedPath), validPng), 0);
+
+    // 3. A read-only dry run touches no staged file.
+    const dryRun = await runReconcileCli(['--dry-run', '--json'], cliEnv);
+    assert.equal(dryRun.code, 0, `Expected exit 0, stderr=${dryRun.stderr}`);
+    assert.equal(JSON.parse(dryRun.stdout.trim()).cleanedTempFilesCount, 0);
+    assert.equal(await fileExists(stagedPath), true);
+    assert.equal(await fileExists(abandonedPath), true);
+
+    // 4. The unfiltered, mutating CLI runs in its own process against the same database and staging directory.
+    const cli = await runReconcileCli(['--json'], cliEnv);
+    assert.equal(cli.code, 0, `Expected exit 0, stderr=${cli.stderr}`);
+    const summary = JSON.parse(cli.stdout.trim());
+
+    assert.equal(
+      await fileExists(stagedPath),
+      true,
+      'The staged file of a retry in flight must survive cleanup whatever the age of the original upload',
+    );
+    assert.equal(Buffer.compare(await fs.readFile(stagedPath), validPng), 0);
+    assert.equal(
+      await fileExists(abandonedPath),
+      false,
+      'The abandoned file of another inactive operation must be removed in the same pass',
+    );
+    assert.equal(summary.cleanedTempFilesCount, 1);
+
+    // 5. The retry resumes and returns the original evidence and bytes.
+    releaseValidation();
+    const retryRes = await retryPromise;
+    assert.equal(retryRes.status, 200);
+    const retried = await retryRes.json();
+    assert.equal(retried.id, original.evidenceId);
+    assert.equal(retried.state, 'Ready');
+    const content = await fetch(`${baseUrl}/api/v1/evidence/${original.evidenceId}/content`, {
+      headers: { cookie: cookieHeader(jar) },
+    });
+    assert.equal(content.status, 200);
+    assert.equal(Buffer.compare(Buffer.from(await content.arrayBuffer()), validPng), 0);
+
+    // One quota charge, no second provider PUT, the completion time and attempts of the operation untouched.
+    assert.deepEqual(await snapshot(), before);
+    assert.deepEqual(await fs.readdir(tempUploadDir), []);
+
+    // 6. Bytes that differ from the original are still rejected with 409.
+    const changed = await retryPng(original.operationId, otherPng);
+    assert.equal(changed.status, 409);
+    assert.equal((await changed.json()).code, 'CONTENT_IDENTITY_MISMATCH');
+    assert.deepEqual(await snapshot(), before);
+    assert.deepEqual(await fs.readdir(tempUploadDir), []);
+  } finally {
+    releaseValidation();
+    validator.validateScreenshotFile = origValidate;
+    if (retryPromise) {
+      await retryPromise.catch(() => null);
     }
   }
 });
