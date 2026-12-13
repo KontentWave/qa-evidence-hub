@@ -47,12 +47,32 @@ export interface R2StorageConfig {
 }
 
 const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/i;
-const HTTP_GATEWAY_TIMEOUT = 504;
 
-function extractS3ErrorInfo(error: unknown): {
+// S3 error codes that R2 documents (https://developers.cloudflare.com/r2/api/error-codes/) for a request it refuses
+// while authenticating, authorizing or validating it, with their documented HTTP status. Only such a rejection shows
+// that the conditional PUT stored nothing, so only these may release the quota reservation.
+const DEFINITE_PRE_COMMIT_REJECTIONS: ReadonlyMap<string, number> = new Map([
+  ['InvalidDigest', 400],
+  ['BadDigest', 400],
+  ['InvalidBucketName', 400],
+  ['InvalidObjectName', 400],
+  ['EntityTooLarge', 400],
+  ['MetadataTooLarge', 400],
+  ['Unauthorized', 401],
+  ['AccessDenied', 403],
+  ['ExpiredRequest', 403],
+  ['SignatureDoesNotMatch', 403],
+  ['NotEntitled', 403],
+  ['NoSuchBucket', 404],
+  ['MissingContentLength', 411],
+]);
+
+interface S3ErrorInfo {
   readonly statusCode: number | undefined;
   readonly name: string;
-} {
+}
+
+function extractS3ErrorInfo(error: unknown): S3ErrorInfo {
   if (typeof error !== 'object' || error === null) {
     return { statusCode: undefined, name: '' };
   }
@@ -70,6 +90,11 @@ function isS3NotFound(error: unknown): boolean {
     info.name === 'NotFound' ||
     info.name === 'NoSuchKey'
   );
+}
+
+// Both the documented error code and its documented HTTP status must match; anything else stays undecided.
+function isDefinitePreCommitRejection(info: S3ErrorInfo): boolean {
+  return info.statusCode !== undefined && DEFINITE_PRE_COMMIT_REJECTIONS.get(info.name) === info.statusCode;
 }
 
 export class R2EvidenceStorageAdapter implements EvidenceStoragePort {
@@ -136,13 +161,11 @@ export class R2EvidenceStorageAdapter implements EvidenceStoragePort {
       if (info.statusCode === 412 || info.name === 'PreconditionFailed') {
         throw new StoragePreconditionFailedError();
       }
-      // A gateway timeout only says the gateway stopped waiting; the origin may still commit the conditional PUT.
-      if (info.statusCode === HTTP_GATEWAY_TIMEOUT) {
-        throw new StorageUncertainWriteError();
-      }
-      if (info.statusCode !== undefined && info.statusCode >= 400 && info.statusCode <= 599) {
+      if (isDefinitePreCommitRejection(info)) {
         throw new StorageProviderRejectedError();
       }
+      // Every 5xx, any other status or error code, and any failure without an HTTP response leave the single
+      // conditional PUT undecided: a gateway or the origin may still commit it later, so the attempt stays Uncertain.
       throw new StorageUncertainWriteError();
     }
   }
