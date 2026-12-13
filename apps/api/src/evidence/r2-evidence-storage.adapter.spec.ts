@@ -41,7 +41,7 @@ describe('R2EvidenceStorageAdapter and FakeEvidenceStorageAdapter (P1-05)', () =
     }
   });
 
-  it('sends single conditional PutObject with If-None-Match: * and x-amz-meta-sha256, and maps 412, 503, and network errors accurately', async () => {
+  it('sends single conditional PutObject with If-None-Match: * and x-amz-meta-sha256, and maps 412 to a precondition failure and 503 and network errors to uncertain writes', async () => {
     const sendMock = vi.fn();
     const adapter = new R2EvidenceStorageAdapter({
       endpoint: 'https://synthetic-account.eu.r2.cloudflarestorage.com',
@@ -105,7 +105,7 @@ describe('R2EvidenceStorageAdapter and FakeEvidenceStorageAdapter (P1-05)', () =
       ),
     ).rejects.toBeInstanceOf(StoragePreconditionFailedError);
 
-    // 503 ServiceUnavailable -> StorageProviderRejectedError
+    // 503 ServiceUnavailable -> StorageUncertainWriteError (the origin may still commit the conditional PUT)
     sendMock.mockRejectedValueOnce(
       Object.assign(new Error('ServiceUnavailable'), {
         name: 'ServiceUnavailable',
@@ -120,7 +120,7 @@ describe('R2EvidenceStorageAdapter and FakeEvidenceStorageAdapter (P1-05)', () =
         sha256,
         { byteSize: payload.length },
       ),
-    ).rejects.toBeInstanceOf(StorageProviderRejectedError);
+    ).rejects.toBeInstanceOf(StorageUncertainWriteError);
 
     // Socket reset / timeout without HTTP response -> StorageUncertainWriteError
     sendMock.mockRejectedValueOnce(
@@ -137,65 +137,120 @@ describe('R2EvidenceStorageAdapter and FakeEvidenceStorageAdapter (P1-05)', () =
     ).rejects.toBeInstanceOf(StorageUncertainWriteError);
   });
 
-  it('classifies an SDK-shaped HTTP 504 gateway timeout as an uncertain write while definite pre-commit rejections stay rejected', async () => {
-    const sendMock = vi.fn();
-    const adapter = new R2EvidenceStorageAdapter({
-      endpoint: 'https://synthetic-account.eu.r2.cloudflarestorage.com',
-      region: 'auto',
-      bucket: 'qaeh-private-test',
-      accessKeyId: 'synthetic-key-id',
-      secretAccessKey: 'synthetic-secret-key',
-      client: {
-        send: sendMock,
-        destroy: vi.fn(),
-      },
-    });
-
+  describe('putOnce outcome classification for SDK-shaped provider errors', () => {
+    const storageKey = 'evidence/55555555-6666-4777-8888-999999999999';
     const payload = Buffer.from('png-bytes-unchanged');
     const sha256 = crypto.createHash('sha256').update(payload).digest('hex');
-    const storageKey = 'evidence/55555555-6666-4777-8888-999999999999';
-    const putOnce = () =>
-      adapter.putOnce(storageKey, Readable.from(payload), 'image/png', sha256, {
-        byteSize: payload.length,
+
+    function createPutHarness() {
+      const sendMock = vi.fn();
+      const adapter = new R2EvidenceStorageAdapter({
+        endpoint: 'https://synthetic-account.eu.r2.cloudflarestorage.com',
+        region: 'auto',
+        bucket: 'qaeh-private-test',
+        accessKeyId: 'synthetic-key-id',
+        secretAccessKey: 'synthetic-secret-key',
+        client: {
+          send: sendMock,
+          destroy: vi.fn(),
+        },
       });
-    // Mirrors what @aws-sdk/client-s3 surfaces for a non-XML gateway response: name "Unknown", status only in $metadata.
-    const sdkError = (httpStatusCode: number, name: string, message: string) =>
+      const putOnce = () =>
+        adapter.putOnce(storageKey, Readable.from(payload), 'image/png', sha256, {
+          byteSize: payload.length,
+        });
+      const putOutcome = () =>
+        putOnce().then(
+          () => null,
+          (error: unknown) => error,
+        );
+      return { sendMock, putOnce, putOutcome };
+    }
+
+    // Mirrors what @aws-sdk/client-s3 surfaces: S3ServiceException with the status only in $metadata, and the name
+    // "Unknown" (message "UnknownError") when the gateway answers without an S3 XML error body.
+    const sdkError = (httpStatusCode: number | undefined, name: string, message: string) =>
       new S3ServiceException({
         name,
         message,
-        $fault: httpStatusCode >= 500 ? 'server' : 'client',
-        $metadata: { httpStatusCode },
+        $fault: httpStatusCode !== undefined && httpStatusCode < 500 ? 'client' : 'server',
+        $metadata: httpStatusCode === undefined ? {} : { httpStatusCode },
       });
 
-    // The gateway stopped waiting, so the single conditional PUT may still commit at the origin later.
-    sendMock.mockRejectedValueOnce(sdkError(504, 'Unknown', 'UnknownError'));
-    const timeoutError = await putOnce().then(
-      () => null,
-      (error: unknown) => error,
+    it.each([
+      [500, 'InternalError', 'We encountered an internal error. Please try again.'],
+      [502, 'Unknown', 'UnknownError'],
+      [503, 'ServiceUnavailable', 'ServiceUnavailable'],
+      [504, 'Unknown', 'UnknownError'],
+      [524, 'Unknown', 'UnknownError'],
+      [599, 'Unknown', 'UnknownError'],
+    ] as const)(
+      'treats HTTP %i (%s) as an uncertain write: the origin may still commit the single conditional PUT',
+      async (status, name, message) => {
+        const { sendMock, putOutcome } = createPutHarness();
+        sendMock.mockRejectedValueOnce(sdkError(status, name, message));
+
+        const outcome = await putOutcome();
+
+        expect(outcome).toBeInstanceOf(StorageUncertainWriteError);
+        expect(outcome).not.toBeInstanceOf(StorageProviderRejectedError);
+        expect(sendMock).toHaveBeenCalledTimes(1);
+        const sentCommand = sendMock.mock.calls[0]?.[0];
+        expect(sentCommand).toBeInstanceOf(PutObjectCommand);
+        expect(sentCommand.input).toMatchObject({
+          Key: storageKey,
+          IfNoneMatch: '*',
+          Metadata: { sha256 },
+        });
+      },
     );
-    expect(timeoutError).toBeInstanceOf(StorageUncertainWriteError);
-    expect(timeoutError).not.toBeInstanceOf(StorageProviderRejectedError);
-    const sentCommand = sendMock.mock.calls[0]?.[0];
-    expect(sentCommand).toBeInstanceOf(PutObjectCommand);
-    expect(sentCommand.input).toMatchObject({
-      Key: storageKey,
-      IfNoneMatch: '*',
-      Metadata: { sha256 },
+
+    it.each([
+      [400, 'InvalidDigest', 'The Content-MD5 or checksum value you specified is not valid'],
+      [400, 'BadDigest', 'The checksum you specified did not match what we received'],
+      [401, 'Unauthorized', 'Unauthorized'],
+      [403, 'AccessDenied', 'Access Denied'],
+      [403, 'SignatureDoesNotMatch', 'The request signature we calculated does not match'],
+      [404, 'NoSuchBucket', 'The specified bucket does not exist'],
+      [411, 'MissingContentLength', 'You must provide the Content-Length HTTP header'],
+    ] as const)(
+      'keeps documented pre-commit rejection HTTP %i %s a provider rejection',
+      async (status, name, message) => {
+        const { sendMock, putOutcome } = createPutHarness();
+        sendMock.mockRejectedValueOnce(sdkError(status, name, message));
+
+        const outcome = await putOutcome();
+
+        expect(outcome).toBeInstanceOf(StorageProviderRejectedError);
+        expect(outcome).not.toBeInstanceOf(StorageUncertainWriteError);
+      },
+    );
+
+    it.each([
+      ['an undocumented 4xx code', 400, 'SomethingNew'],
+      ['a non-XML 403 from a gateway', 403, 'Unknown'],
+      ['a documented code with a 5xx status', 500, 'AccessDenied'],
+      ['a documented code with another 4xx status', 400, 'AccessDenied'],
+      ['a request timeout', 408, 'RequestTimeout'],
+      ['a rate limit while another write to the key may be running', 429, 'TooManyRequests'],
+      ['a client disconnect that proves nothing about the commit', 400, 'ClientDisconnect'],
+      ['a documented code without an HTTP status', undefined, 'InvalidDigest'],
+    ] as const)('treats %s (%s %s) as an uncertain write', async (_label, status, name) => {
+      const { sendMock, putOutcome } = createPutHarness();
+      sendMock.mockRejectedValueOnce(sdkError(status, name, name));
+
+      const outcome = await putOutcome();
+
+      expect(outcome).toBeInstanceOf(StorageUncertainWriteError);
+      expect(outcome).not.toBeInstanceOf(StorageProviderRejectedError);
     });
 
-    // Definite rejections before commit stay provider rejections.
-    for (const [status, name, message] of [
-      [400, 'InvalidDigest', 'The Content-MD5 or checksum value you specified is not valid'],
-      [403, 'AccessDenied', 'Access Denied'],
-      [503, 'ServiceUnavailable', 'ServiceUnavailable'],
-    ] as const) {
-      sendMock.mockRejectedValueOnce(sdkError(status, name, message));
-      await expect(putOnce()).rejects.toBeInstanceOf(StorageProviderRejectedError);
-    }
+    it('keeps HTTP 412 on its dedicated HEAD reconciliation path', async () => {
+      const { sendMock, putOutcome } = createPutHarness();
+      sendMock.mockRejectedValueOnce(sdkError(412, 'PreconditionFailed', 'PreconditionFailed'));
 
-    // 412 keeps its dedicated HEAD reconciliation path.
-    sendMock.mockRejectedValueOnce(sdkError(412, 'PreconditionFailed', 'PreconditionFailed'));
-    await expect(putOnce()).rejects.toBeInstanceOf(StoragePreconditionFailedError);
+      expect(await putOutcome()).toBeInstanceOf(StoragePreconditionFailedError);
+    });
   });
 
   it('implements locate, read, and idempotent delete on R2EvidenceStorageAdapter', async () => {

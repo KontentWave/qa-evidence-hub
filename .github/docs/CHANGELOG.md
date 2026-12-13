@@ -4,6 +4,21 @@ All notable changes to QA Evidence Hub are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-1.0 versions (`0.x.y`) reflect active Phase 1 development on synthetic data only; real client data remains unauthorized until `F03`–`F04` and the section 8 production audit verdict pass in `P1-13`.
 
+## [0.5.4] - 2026-12-13
+
+### Fixed (`P1-05` `AC02` Follow-Up — R2 Write Outcomes and Retry of a Completed Upload)
+
+- Classified every HTTP `5xx` and every unrecognized outcome of `R2EvidenceStorageAdapter.putOnce` (`apps/api/src/evidence/r2-evidence-storage.adapter.ts`) as `StorageUncertainWriteError`, so the attempt is recorded `Uncertain` and keeps its exact `reserved_bytes` until positive settlement proof exists; `0.5.3` had fixed only the `504` case, while `500`, `502`, `503`, `524` and any other `5xx` still released the reservation and let `discard` settle while a delayed conditional `PUT` could recreate an untracked private object (`VG-P105-02`). Only documented, definite pre-commit rejections — an R2 error code from Cloudflare's R2 error-code reference together with its documented HTTP status, for example `400 InvalidDigest` and `403 AccessDenied` — still raise `StorageProviderRejectedError` and the `RejectedNoCommit` outcome. The conditional `PUT` (`If-None-Match: *`) and the `412` `HEAD` reconciliation are unchanged.
+- Kept the staged file of a retry of an already `Completed` upload safe from staged-upload cleanup in other processes (API startup and the mutating `scripts/reconcile-evidence.ts`) for the whole retry, whatever the age of the original upload: before it stages its file the retry moves `updated_at` past `completed_at` (a `Completed` row cannot hold a lease), renews that mark every heartbeat, and `EvidenceService.findProtectedTempOperationIds` treats such an operation as active for `60` seconds after the last renewal. Previously only the `30`-second completed window protected the file, so a retry validating a file for an upload older than that failed when another process cleaned (`VG-P105-03`). `completed_at`, quota and attempts are untouched and changed bytes still return `409`.
+
+### Added
+
+- Red-first regressions: SDK-shaped `500`, `502`, `503`, `504`, `524` and an unlisted `599` plus documented and undocumented `4xx` cases in `apps/api/src/evidence/r2-evidence-storage.adapter.spec.ts` (the existing `503` expectation now expects an uncertain write); the PostgreSQL 19 delayed-write flow in `apps/api/test/evidence-upload-recovery.spec.ts` now runs for `502`, `504` and `524` over the in-memory simulated S3 transport (`Uncertain` attempt and exact reservation before discard, `DeletionPending` and the reservation kept across an empty `HEAD` and normal and forced reconciliation, late write removed by cleanup, never `Ready`, quota released once by repeated discards); a PostgreSQL 19 test with a second instance showing the retry mark is renewed while the retry runs and stops afterwards; and a test in `scripts/reconcile-evidence.test.mjs` that runs the unfiltered mutating `reconcile-evidence.ts --json` in a separate process while a retry of an upload completed a minute ago is paused after its `.part` file is staged (the active file survives, the abandoned file of another inactive operation is removed, the retry returns the original `Ready` evidence and bytes with one quota charge and no second provider `PUT`, changed bytes still return `409`).
+
+### Changed
+
+- Updated `.github/docs/runbook.md` §7 (provider outcome classification with the documented definite-rejection list, the retry-of-`Completed` staging protection replacing the residual `VG-P105-03` gap) and `.github/docs/adr/004-private-r2-evidence-storage.md`; live private R2 verification of `5xx` behavior remains in `P1-11` / `F03` (`VG-P105-01`, `VG-P105-02`). No schema, migration, dependency, Dockerfile, Compose, workflow or OpenAPI change.
+
 ## [0.5.3] - 2026-12-10
 
 ### Fixed (`P1-05` `AC02` Follow-Up — R2 Gateway-Timeout Reservation and Live Staging Cleanup)
