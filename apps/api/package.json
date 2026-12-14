@@ -42,7 +42,7 @@
     "@swc/core": "1.16.22",
     "@types/busboy": "1.5.5",
     "@types/express": "5.0.6",
-    "@types/node": "24.19.4",
+    "@types/node": "24.19.5",
     "@types/pg": "8.23.1",
     "@types/supertest": "7.2.1",
     "@vitest/coverage-v8": "5.1.2",
