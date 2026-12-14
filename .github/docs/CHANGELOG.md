@@ -4,6 +4,12 @@ All notable changes to QA Evidence Hub are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-1.0 versions (`0.x.y`) reflect active Phase 1 development on synthetic data only; real client data remains unauthorized until `F03`–`F04` and the section 8 production audit verdict pass in `P1-13`.
 
+## [0.5.5] - 2026-12-14
+
+### Changed (Weekly Dependency/Image Bumps)
+
+- Applied consolidated weekly dependency and container base-image updates superseding Dependabot PRs `#49`–`#54`: `next` `16.5.0` -> `16.5.1` (`next-and-react`), `@aws-sdk/client-s3` `3.1184.0` -> `3.1189.0` (`evidence-and-storage`), `@playwright/test` `1.65.2` -> `1.66.0` and `jsdom` `31.0.1` -> `31.2.0` (`vitest-and-testing`), `@types/node` `24.19.4` -> `24.19.5` and `typescript-eslint` `8.74.0` -> `8.75.0` (`lint-and-types`), `@swc/core` `1.16.22` -> `1.16.30`, and `node:24.24.0-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7` across `apps/api/Dockerfile` and `apps/web/Dockerfile`. The upstream Docker Hub `postgres:19-bookworm` digest is unchanged; `nginx:1.31-alpine-slim` has a newer upstream digest (`sha256:16e1ee26...`) that is not adopted here. No schema, migration, workflow, Compose or OpenAPI change.
+
 ## [0.5.4] - 2026-12-13
 
 ### Fixed (`P1-05` `AC02` Follow-Up — R2 Write Outcomes and Retry of a Completed Upload)
