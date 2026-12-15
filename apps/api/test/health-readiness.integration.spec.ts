@@ -38,7 +38,7 @@ describe('API PostgreSQL readiness and baseline migration integration', () => {
     }
   });
 
-  it('applies baseline, P1-03 auth, P1-04 engagement-context, and P1-05 evidence migrations cleanly with no out-of-slice domain tables', async () => {
+  it('applies baseline, P1-03 auth, P1-04 engagement-context, P1-05 evidence, and P1-06 findings migrations cleanly with no out-of-slice domain tables', async () => {
     const client = new pg.Client({ connectionString: databaseUrl });
     await client.connect();
 
@@ -53,6 +53,7 @@ describe('API PostgreSQL readiness and baseline migration integration', () => {
         '20261121000000_owner_and_auth_sessions',
         '20261123000000_engagement_context',
         '20261129000000_evidence_and_upload_operations',
+        '20261215000000_findings_and_evidence_links',
       ]);
       for (const row of migrations.rows) {
         expect(row.finished_at).not.toBeNull();
@@ -70,8 +71,11 @@ describe('API PostgreSQL readiness and baseline migration integration', () => {
         'auth_sessions',
         'clients',
         'evidence',
+        'evidence_links',
         'evidence_upload_attempts',
         'evidence_upload_operations',
+        'finding_events',
+        'findings',
         'owners',
         'projects',
         'test_sessions',

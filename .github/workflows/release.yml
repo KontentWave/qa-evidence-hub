@@ -59,6 +59,7 @@ jobs:
           pnpm test:bdd:auth
           pnpm test:bdd:engagement
           pnpm test:bdd:evidence
+          pnpm test:bdd:findings
           pnpm verify:security:secrets
           pnpm verify:security:static
           pnpm verify:security:deps

@@ -8,6 +8,7 @@ import {
   fetchProjectSessionDetailForOwner,
   getRawSessionCookie,
   requireAuthenticatedOwner,
+  triggerNotFound,
   unwrapSsrDataOrRedirect,
 } from '../../../../../../../src/lib/api';
 import { formatUtcInTimeZone } from '../../../../../../../src/lib/timezone';
@@ -20,18 +21,32 @@ export interface SessionDetailPageProps {
     projectId: string;
     sessionId: string;
   }>;
+  readonly searchParams?: Promise<{ evidenceCursor?: string | string[] }>;
 }
 
-export default async function SessionDetailPage({ params }: SessionDetailPageProps) {
+export default async function SessionDetailPage({ params, searchParams }: SessionDetailPageProps) {
   const owner = await requireAuthenticatedOwner();
   const { clientId, projectId, sessionId } = await params;
+  const rawEvidenceCursor = searchParams ? (await searchParams).evidenceCursor : undefined;
+  if (
+    Array.isArray(rawEvidenceCursor) ||
+    (typeof rawEvidenceCursor === 'string' && rawEvidenceCursor.trim().length === 0)
+  ) {
+    triggerNotFound();
+  }
+  const activeEvidenceCursor =
+    typeof rawEvidenceCursor === 'string' ? rawEvidenceCursor.trim() : undefined;
   const rawToken = await getRawSessionCookie();
 
   const [clientRes, projectRes, sessionRes, evidenceRes] = await Promise.all([
     fetchClientDetailForOwner(clientId, rawToken),
     fetchClientProjectDetailForOwner(clientId, projectId, rawToken),
     fetchProjectSessionDetailForOwner(projectId, sessionId, rawToken),
-    fetchProjectEvidenceForOwner(projectId, rawToken, { sessionId }),
+    fetchProjectEvidenceForOwner(
+      projectId,
+      rawToken,
+      activeEvidenceCursor ? { sessionId, cursor: activeEvidenceCursor } : { sessionId },
+    ),
   ]);
 
   const client = unwrapSsrDataOrRedirect(clientRes);
@@ -143,6 +158,23 @@ export default async function SessionDetailPage({ params }: SessionDetailPagePro
         </dl>
       </section>
 
+      <section aria-labelledby="session-findings-heading" className="card no-print">
+        <h2 id="session-findings-heading">Findings from this session</h2>
+        <div className="button-row">
+          {project.status === 'Active' ? (
+            <a
+              className="btn-primary"
+              href={`/clients/${client.id}/projects/${project.id}/findings/new?sessionId=${session.id}`}
+            >
+              Record a finding from this session
+            </a>
+          ) : null}
+          <a className="btn-secondary" href={`/clients/${client.id}/projects/${project.id}/findings`}>
+            View project findings
+          </a>
+        </div>
+      </section>
+
       <section aria-labelledby="session-capture-evidence-heading" className="card no-print">
         <h2 id="session-capture-evidence-heading">Capture screenshot in this session</h2>
         {project.status === 'Active' ? (
@@ -179,6 +211,28 @@ export default async function SessionDetailPage({ params }: SessionDetailPagePro
             sessionLabelsById={{ [session.id]: session.purpose }}
           />
         )}
+        {evidencePage !== null && (activeEvidenceCursor || evidencePage.nextCursor) ? (
+          <nav aria-label="Session evidence pagination" className="pagination-nav no-print">
+            {activeEvidenceCursor ? (
+              <a
+                className="pagination-link"
+                href={`/clients/${client.id}/projects/${project.id}/sessions/${session.id}`}
+              >
+                Newest evidence
+              </a>
+            ) : null}
+            {evidencePage.nextCursor ? (
+              <a
+                className="pagination-link"
+                href={`/clients/${client.id}/projects/${project.id}/sessions/${session.id}?evidenceCursor=${encodeURIComponent(
+                  evidencePage.nextCursor,
+                )}`}
+              >
+                Older evidence
+              </a>
+            ) : null}
+          </nav>
+        ) : null}
       </section>
     </main>
   );

@@ -4,6 +4,7 @@ import { ClientsModule } from './clients/clients.module';
 import type { ApiEnv } from './config/env.validation';
 import { EvidenceModule } from './evidence/evidence.module';
 import type { EvidenceModuleOptions } from './evidence/evidence.service';
+import { FindingsModule } from './findings/findings.module';
 import { HealthModule } from './health/health.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { ProjectsModule } from './projects/projects.module';
@@ -22,6 +23,7 @@ export class AppModule {
         ProjectsModule,
         SessionsModule,
         EvidenceModule.register(env, options),
+        FindingsModule,
       ],
     };
   }

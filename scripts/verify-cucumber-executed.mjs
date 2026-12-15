@@ -2,7 +2,11 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export function evaluateCucumberJsonReport(features, label = 'Foundation BDD') {
+export function evaluateCucumberJsonReport(
+  features,
+  label = 'Foundation BDD',
+  expectedScenarios = undefined,
+) {
   const errors = [];
 
   if (!Array.isArray(features)) {
@@ -45,11 +49,29 @@ export function evaluateCucumberJsonReport(features, label = 'Foundation BDD') {
     );
   }
 
+  if (expectedScenarios !== undefined && executedScenarios !== expectedScenarios) {
+    errors.push(
+      `${label}: expected exactly ${expectedScenarios} executed scenario(s) but observed ${executedScenarios}`,
+    );
+  }
+
   return {
     ok: errors.length === 0,
     executedScenarios,
     errors,
   };
+}
+
+export function parseExpectedScenariosArg(argv) {
+  const flagIndex = argv.indexOf('--expect-scenarios');
+  if (flagIndex === -1) {
+    return undefined;
+  }
+  const raw = argv[flagIndex + 1];
+  if (typeof raw !== 'string' || !/^[1-9]\d{0,3}$/.test(raw)) {
+    throw new Error('--expect-scenarios requires a positive integer');
+  }
+  return Number(raw);
 }
 
 async function main() {
@@ -76,7 +98,15 @@ async function main() {
     process.exit(1);
   }
 
-  const result = evaluateCucumberJsonReport(parsed, 'Foundation BDD');
+  let expectedScenarios;
+  try {
+    expectedScenarios = parseExpectedScenariosArg(process.argv.slice(3));
+  } catch (error) {
+    process.stderr.write(`BDD verification failed: ${error.message}\n`);
+    process.exit(1);
+  }
+
+  const result = evaluateCucumberJsonReport(parsed, 'Foundation BDD', expectedScenarios);
   if (!result.ok) {
     for (const err of result.errors) {
       process.stderr.write(`${err}\n`);

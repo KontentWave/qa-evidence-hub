@@ -152,6 +152,24 @@ export default async function ProjectDetailPage({
         </dl>
       </section>
 
+      <section aria-labelledby="project-findings-heading" className="card">
+        <h2 id="project-findings-heading">Findings</h2>
+        <p className="form-hint">
+          Findings belong to this project. Each one keeps its origin session context and can reuse
+          screenshots from any session in the project.
+        </p>
+        <div className="button-row no-print">
+          <a className="btn-secondary" href={`/clients/${client.id}/projects/${project.id}/findings`}>
+            View findings
+          </a>
+          {project.status === 'Active' ? (
+            <a className="btn-primary" href={`/clients/${client.id}/projects/${project.id}/findings/new`}>
+              Record a finding
+            </a>
+          ) : null}
+        </div>
+      </section>
+
       <section aria-labelledby="new-session-heading" className="card no-print">
         <h2 id="new-session-heading">Create test session</h2>
         <CreateSessionForm

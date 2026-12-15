@@ -979,7 +979,7 @@ test(
     ]);
     assert.equal(
       publicTablesOut.stdout.trim(),
-      '_prisma_migrations,auth_sessions,clients,evidence,evidence_upload_attempts,evidence_upload_operations,owners,projects,test_sessions',
+      '_prisma_migrations,auth_sessions,clients,evidence,evidence_links,evidence_upload_attempts,evidence_upload_operations,finding_events,findings,owners,projects,test_sessions',
     );
 
     // 7b. Verify Secure cookie issuance and transport enforcement through Nginx with test-only HTTPS.

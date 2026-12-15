@@ -4,7 +4,11 @@ import {
   createApiClient,
   type EvidenceListResponse,
   type EvidenceSummary,
+  type FindingDetail,
+  type FindingListResponse,
+  type FindingSummary,
   type ListProjectEvidenceQuery,
+  type ListProjectFindingsQuery,
   type ListProjectSessionsQuery,
   type OwnerSummary,
   type ProjectSummary,
@@ -19,7 +23,11 @@ export type {
   ClientSummary,
   EvidenceListResponse,
   EvidenceSummary,
+  FindingDetail,
+  FindingListResponse,
+  FindingSummary,
   ListProjectEvidenceQuery,
+  ListProjectFindingsQuery,
   ListProjectSessionsQuery,
   OwnerSummary,
   ProjectSummary,
@@ -413,6 +421,61 @@ export async function fetchProjectEvidenceForOwner(
         ...(Object.keys(normalizedQuery).length > 0 ? { query: normalizedQuery } : {}),
       },
     });
+    return classifyReadResponse(response.status, data);
+  } catch {
+    return { kind: 'error' };
+  }
+}
+
+export async function fetchProjectFindingsForOwner(
+  projectId: string,
+  rawSessionCookie?: string,
+  query?: ListProjectFindingsQuery,
+  customFetch: typeof globalThis.fetch = globalThis.fetch,
+): Promise<SsrReadResult<FindingListResponse>> {
+  if (!SAFE_UUID_REGEX.test(projectId)) {
+    return { kind: 'not_found' };
+  }
+  if (query?.cursor !== undefined && !SAFE_SESSION_CURSOR_REGEX.test(query.cursor)) {
+    return { kind: 'not_found' };
+  }
+  const token = rawSessionCookie ?? (await getRawSessionCookie());
+  const client = createAuthenticatedSsrClient(token, customFetch);
+  if (!client) {
+    return { kind: 'unauthorized' };
+  }
+  try {
+    const { data, response } = await client.GET('/api/v1/projects/{projectId}/findings', {
+      params: {
+        path: { projectId },
+        ...(query?.cursor !== undefined ? { query: { cursor: query.cursor } } : {}),
+      },
+    });
+    return classifyReadResponse(response.status, data);
+  } catch {
+    return { kind: 'error' };
+  }
+}
+
+export async function fetchProjectFindingDetailForOwner(
+  projectId: string,
+  findingId: string,
+  rawSessionCookie?: string,
+  customFetch: typeof globalThis.fetch = globalThis.fetch,
+): Promise<SsrReadResult<FindingDetail>> {
+  if (!SAFE_UUID_REGEX.test(projectId) || !SAFE_UUID_REGEX.test(findingId)) {
+    return { kind: 'not_found' };
+  }
+  const token = rawSessionCookie ?? (await getRawSessionCookie());
+  const client = createAuthenticatedSsrClient(token, customFetch);
+  if (!client) {
+    return { kind: 'unauthorized' };
+  }
+  try {
+    const { data, response } = await client.GET(
+      '/api/v1/projects/{projectId}/findings/{findingId}',
+      { params: { path: { projectId, findingId } } },
+    );
     return classifyReadResponse(response.status, data);
   } catch {
     return { kind: 'error' };

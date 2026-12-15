@@ -12,6 +12,9 @@ import {
   TRUSTED_PROXY_CHECKER_KEY,
 } from './config/trusted-proxy';
 
+// Four 20,000-character long-text fields may exceed Express's 100 kB default as UTF-8.
+export const JSON_BODY_LIMIT = '512kb';
+
 export interface ConfigureAppOptions {
   readonly mountSwaggerUi?: boolean;
 }
@@ -64,6 +67,7 @@ export function configureApp(
   options?: ConfigureAppOptions,
 ): void {
   app.disable('x-powered-by');
+  app.useBodyParser('json', { limit: JSON_BODY_LIMIT });
   const proxyTrust = createConfiguredProxyTrust(env.trustProxy);
   app.set('trust proxy', proxyTrust.expressSetting);
   app.set(TRUSTED_PROXY_CHECKER_KEY, proxyTrust.isTrustedPeer);
