@@ -11,9 +11,13 @@ Feature: Keep the personal workspace private
       | page               |
       | project page       |
 
+    @P1-06
     Examples:
       | page               |
       | finding page       |
+
+    Examples:
+      | page               |
       | project report     |
 
   @P1-05
@@ -23,6 +27,7 @@ Feature: Keep the personal workspace private
     Then I receive an unauthorized response with no evidence bytes
     And I am not redirected to a publicly accessible provider file
 
+  @P1-06
   Scenario: Reject a mutation without a valid anti-CSRF token
     Given I am signed in as the provisioned owner
     When I submit an otherwise valid finding creation request without a valid anti-CSRF token

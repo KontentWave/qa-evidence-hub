@@ -32,7 +32,7 @@ interface SelectedFileFixture {
   readonly contentType: string;
 }
 
-interface EvidenceBddWorld {
+export interface EvidenceBddWorld {
   databaseUrl?: string;
   origin?: string;
   ownerLogin?: string;
@@ -70,7 +70,7 @@ interface EvidenceBddWorld {
   seededDownloadBytes?: Buffer;
 }
 
-interface EvidenceBddRuntime {
+export interface EvidenceBddRuntime {
   app: NestExpressApplication;
   readonly apiPort: number;
   readonly webPort: number;
@@ -86,9 +86,13 @@ const REPO_ROOT = path.resolve(__dirname, '../../../..');
 const PROVISION_SCRIPT = path.join(REPO_ROOT, 'scripts', 'provision-owner.ts');
 const WEB_DIR = path.join(REPO_ROOT, 'apps', 'web');
 const NEXT_BIN = path.join(WEB_DIR, 'node_modules', 'next', 'dist', 'bin', 'next');
-const DEFAULT_QUOTA_BYTES = 1024 * 1024 * 1024;
+export const DEFAULT_QUOTA_BYTES = 1024 * 1024 * 1024;
 
 let evidenceRuntime: EvidenceBddRuntime | null = null;
+
+export function getEvidenceRuntime(): EvidenceBddRuntime | null {
+  return evidenceRuntime;
+}
 let cachedFixtures: {
   validPng: Buffer;
   validJpeg: Buffer;
@@ -119,7 +123,7 @@ function padPngToExactSize(basePng: Buffer, targetBytes: number): Buffer {
   ]);
 }
 
-async function ensureSyntheticFixtures() {
+export async function ensureSyntheticFixtures() {
   if (cachedFixtures) {
     return cachedFixtures;
   }
@@ -198,7 +202,7 @@ function updateCookieJar(
   }
 }
 
-function serializeCookieJar(jar: Map<string, string>): string {
+export function serializeCookieJar(jar: Map<string, string>): string {
   return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
 }
 
@@ -261,7 +265,7 @@ async function createApiInstance(
   return app;
 }
 
-async function ensureEvidenceRuntime(
+export async function ensureEvidenceRuntime(
   databaseUrl: string,
   quotaBytes = DEFAULT_QUOTA_BYTES,
 ): Promise<EvidenceBddRuntime> {
@@ -348,7 +352,7 @@ async function ensureEvidenceRuntime(
   return evidenceRuntime;
 }
 
-async function resetDbAndStorage(databaseUrl: string, runtime: EvidenceBddRuntime): Promise<void> {
+export async function resetDbAndStorage(databaseUrl: string, runtime: EvidenceBddRuntime): Promise<void> {
   const client = new pg.Client({ connectionString: databaseUrl });
   await client.connect();
   try {
@@ -367,7 +371,7 @@ async function resetDbAndStorage(databaseUrl: string, runtime: EvidenceBddRuntim
     .resetStatsForTest();
 }
 
-async function provisionAndLoginForWorld(
+export async function provisionAndLoginForWorld(
   world: EvidenceBddWorld,
   runtime: EvidenceBddRuntime,
 ): Promise<{ jar: Map<string, string>; csrfToken: string; ownerId: string }> {
