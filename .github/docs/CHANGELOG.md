@@ -4,6 +4,20 @@ All notable changes to QA Evidence Hub are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-1.0 versions (`0.x.y`) reflect active Phase 1 development on synthetic data only; real client data remains unauthorized until `F03`–`F04` and the section 8 production audit verdict pass in `P1-13`.
 
+## [0.6.0] - 2026-12-15
+
+### Added (`P1-06` — Findings and Reusable Same-Project Evidence Links)
+
+- Migration `20261215000000_findings_and_evidence_links`: `findings` (origin session composite FK `(project_id, origin_session_id)`, `UNIQUE(project_id, id)`, trimmed/length CHECKs, `Critical`/`High`/`Medium`/`Low` severity, `Open` status, copied `origin_*` session context fixed by trigger), append-only `finding_events` (one `Created` per finding) and `evidence_links` (NOT NULL project/evidence/finding, composite FKs to finding and evidence, `UNIQUE(finding_id, evidence_id)`, immutable rows, and a BEFORE INSERT trigger that locks the evidence row `FOR SHARE` and admits only `Ready` evidence without blocking later tombstones).
+- `apps/api/src/findings/`: `POST`/`GET /api/v1/projects/:projectId/findings` (`50`/page newest-first keyset cursor), `GET .../findings/:findingId` and idempotent `POST .../findings/:findingId/evidence-links`. Creation validates the actor, active project, same-project origin session and `1`–`50` distinct Ready same-project screenshots (any session or project-wide), then writes the finding, links and one creation event in one transaction; mixed selections with missing, foreign or non-Ready items are rejected atomically; reuse copies no bytes and does not touch storage or quota. OpenAPI and `packages/api-client` regenerated.
+- Next.js finding list, creation and detail pages under `/clients/[clientId]/projects/[projectId]/findings`, links from project and session pages, older-evidence pagination on the session page, and an evidence picker that loads older pages while keeping selections; focused, linked error summary and kept inputs on failure.
+- `pnpm test:bdd:findings` (`9/9`: `7` `AC03` `@S1` + `2` `@P1-06` `AC07`), wired into `ci.yml` (report retained) and `release.yml`; `scripts/verify-cucumber-executed.mjs --expect-scenarios`; `apps/api/test/evidence-link.spec.ts`, `findings.spec.ts`, `findings.spec.tsx` and `e2e/finding-management.spec.ts`. Audit run [20261215T140316Z-0d9fc40](./audit/20261215T140316Z-0d9fc40/README.md).
+
+### Changed
+
+- `private-access.feature`: the `finding page` example is its own `@P1-06` Examples block and the finding CSRF scenario is tagged `@P1-06`; scenario names are unchanged.
+- The API JSON body limit is `512 kB` (was Express's `100 kB` default) so four `20,000`-character multibyte fields fit; Nginx limits are unchanged.
+
 ## [0.5.5] - 2026-12-14
 
 ### Changed (Weekly Dependency/Image Bumps)
