@@ -74,6 +74,10 @@ export function LinkFindingEvidenceForm({
       fail('Select at least one Ready screenshot to link.');
       return;
     }
+    if (selected.size > 50) {
+      fail('Select at most 50 screenshots per request; deselect some and link the rest afterwards.');
+      return;
+    }
     setSubmitting(true);
     setErrorMessage(null);
     setStatus('Linking selected evidence…');

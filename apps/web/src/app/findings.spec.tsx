@@ -362,6 +362,31 @@ describe('P1-06 finding pages and accessible forms', () => {
     );
   });
 
+  it('blocks selections above the 50-item server limit with an actionable message', async () => {
+    const fetchImpl = vi.fn<typeof globalThis.fetch>();
+    const many = Array.from({ length: 51 }, (_, i) =>
+      evidence(`66666666-7777-4888-8999-${String(i).padStart(12, '0')}`, `Bulk ${i}`),
+    );
+    render(
+      <CreateFindingForm
+        clientId={CLIENT_ID}
+        defaultSessionId={SESSION_ID}
+        fetchImpl={fetchImpl}
+        initialEvidence={many}
+        initialEvidenceCursor={null}
+        initialSessions={[SESSION]}
+        initialSessionsCursor={null}
+        ownerTimezone="Europe/Bratislava"
+        projectId={PROJECT_ID}
+      />,
+    );
+    for (const box of screen.getAllByRole('checkbox')) fireEvent.click(box);
+    fillRequiredText();
+    fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Select at most 50 screenshots');
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it('distinguishes expired login, CSRF refresh, archived projects and connectivity failures', async () => {
     const statuses = [401, 403, 409, 404];
     let call = 0;

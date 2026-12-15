@@ -80,6 +80,12 @@ const API_FIELD_TO_CONTROL: Record<string, FieldIssueLink> = {
   },
 };
 
+const EVIDENCE_SELECTION_MAX = 50;
+const TOO_MANY_EVIDENCE: FieldIssueLink = {
+  fieldId: 'finding-evidence',
+  message: `Select at most ${EVIDENCE_SELECTION_MAX} screenshots; deselect some and link the rest from the finding page.`,
+};
+
 const TEXT_FIELDS: ReadonlyArray<{
   readonly key: 'title' | 'description' | 'steps' | 'expectedResult' | 'actualResult';
   readonly max: number;
@@ -229,6 +235,8 @@ export function CreateFindingForm({
     }
     if (selectedEvidence.size === 0) {
       fieldIssues.push(API_FIELD_TO_CONTROL.evidenceIds!);
+    } else if (selectedEvidence.size > EVIDENCE_SELECTION_MAX) {
+      fieldIssues.push(TOO_MANY_EVIDENCE);
     }
 
     if (fieldIssues.length > 0) {
@@ -290,9 +298,11 @@ export function CreateFindingForm({
       for (const entry of errorBody.fieldErrors ?? []) {
         const mapped = API_FIELD_TO_CONTROL[entry.field];
         if (mapped && !serverIssues.some((issue) => issue.fieldId === mapped.fieldId)) {
+          const isEvidence = entry.field === 'evidenceIds';
           serverIssues.push(
-            entry.field === 'evidenceIds' &&
-              entry.issues.some((issue) => issue.includes('readySameProjectEvidence'))
+            isEvidence && entry.issues.some((issue) => issue.includes('"arrayMaxSize"'))
+              ? TOO_MANY_EVIDENCE
+              : isEvidence && entry.issues.some((issue) => issue.includes('readySameProjectEvidence'))
               ? {
                   fieldId: 'finding-evidence',
                   message:
