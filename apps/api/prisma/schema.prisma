@@ -7,16 +7,19 @@ datasource db {
 }
 
 model Owner {
-  id              String        @id @default(uuid()) @db.Uuid
-  singletonKey    Boolean       @unique @default(true) @map("singleton_key")
-  loginIdentifier String        @unique @map("login_identifier") @db.VarChar(200)
-  passwordHash    String        @map("password_hash")
-  timezone        String        @default("Europe/Bratislava") @db.VarChar(100)
-  createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt       DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
+  id              String                    @id @default(uuid()) @db.Uuid
+  singletonKey    Boolean                   @unique @default(true) @map("singleton_key")
+  loginIdentifier String                    @unique @map("login_identifier") @db.VarChar(200)
+  passwordHash    String                    @map("password_hash")
+  timezone        String                    @default("Europe/Bratislava") @db.VarChar(100)
+  createdAt       DateTime                  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime                  @updatedAt @map("updated_at") @db.Timestamptz(6)
   sessions        AuthSession[]
   evidence        Evidence[]
   uploadOps       EvidenceUploadOperation[]
+  findings        Finding[]
+  findingEvents   FindingEvent[]
+  evidenceLinks   EvidenceLink[]
 
   @@map("owners")
 }
@@ -72,6 +75,7 @@ model Project {
   sessions  TestSession[]
   evidence  Evidence[]
   uploadOps EvidenceUploadOperation[]
+  findings  Finding[]
 
   @@index([clientId, createdAt(sort: Desc), id(sort: Desc)], map: "projects_client_id_created_at_id_idx")
   @@map("projects")
@@ -94,6 +98,7 @@ model TestSession {
 
   project  Project    @relation(fields: [projectId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   evidence Evidence[]
+  findings Finding[]
 
   @@unique([projectId, id], map: "test_sessions_project_id_id_key")
   @@index([projectId, startedAt(sort: Desc), createdAt(sort: Desc), id(sort: Desc)], map: "test_sessions_project_id_started_at_idx")
@@ -173,6 +178,7 @@ model Evidence {
   session         TestSession?             @relation(fields: [projectId, sessionId], references: [projectId, id], onDelete: Restrict, onUpdate: Restrict)
   creator         Owner                    @relation(fields: [createdBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
   uploadOperation EvidenceUploadOperation?
+  links           EvidenceLink[]
 
   @@unique([projectId, id], map: "evidence_project_id_id_key")
   @@index([projectId, submittedAt(sort: Desc), id(sort: Desc)], map: "evidence_project_id_submitted_at_id_idx")
@@ -225,4 +231,88 @@ model EvidenceUploadAttempt {
   @@unique([operationId, generation], map: "evidence_upload_attempts_operation_id_generation_key")
   @@index([operationId, state], map: "evidence_upload_attempts_op_state_idx")
   @@map("evidence_upload_attempts")
+}
+
+enum FindingSeverity {
+  Critical
+  High
+  Medium
+  Low
+
+  @@map("finding_severity")
+}
+
+enum FindingStatus {
+  Open
+
+  @@map("finding_status")
+}
+
+enum FindingEventType {
+  Created
+
+  @@map("finding_event_type")
+}
+
+model Finding {
+  id                 String          @id @default(uuid()) @db.Uuid
+  projectId          String          @map("project_id") @db.Uuid
+  originSessionId    String          @map("origin_session_id") @db.Uuid
+  title              String          @db.VarChar(200)
+  description        String          @db.Text
+  severity           FindingSeverity
+  steps              String          @db.Text
+  expectedResult     String          @map("expected_result") @db.Text
+  actualResult       String          @map("actual_result") @db.Text
+  status             FindingStatus   @default(Open)
+  originEnvironment  String?         @map("origin_environment") @db.VarChar(200)
+  originDevice       String?         @map("origin_device") @db.VarChar(200)
+  originOs           String?         @map("origin_os") @db.VarChar(200)
+  originBrowser      String?         @map("origin_browser") @db.VarChar(200)
+  originBuildVersion String?         @map("origin_build_version") @db.VarChar(200)
+  createdBy          String          @map("created_by") @db.Uuid
+  createdAt          DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime        @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  project       Project        @relation(fields: [projectId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  originSession TestSession    @relation(fields: [projectId, originSessionId], references: [projectId, id], onDelete: Restrict, onUpdate: Restrict)
+  creator       Owner          @relation(fields: [createdBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  events        FindingEvent[]
+  evidenceLinks EvidenceLink[]
+
+  @@unique([projectId, id], map: "findings_project_id_id_key")
+  @@index([projectId, createdAt(sort: Desc), id(sort: Desc)], map: "findings_project_id_created_at_id_idx")
+  @@index([projectId, originSessionId], map: "findings_project_id_origin_session_id_idx")
+  @@map("findings")
+}
+
+model FindingEvent {
+  id         String           @id @default(uuid()) @db.Uuid
+  findingId  String           @map("finding_id") @db.Uuid
+  actorId    String           @map("actor_id") @db.Uuid
+  eventType  FindingEventType @map("event_type")
+  occurredAt DateTime         @default(now()) @map("occurred_at") @db.Timestamptz(6)
+
+  finding Finding @relation(fields: [findingId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  actor   Owner   @relation(fields: [actorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([findingId, occurredAt, id], map: "finding_events_finding_id_occurred_at_idx")
+  @@map("finding_events")
+}
+
+model EvidenceLink {
+  id         String   @id @default(uuid()) @db.Uuid
+  projectId  String   @map("project_id") @db.Uuid
+  evidenceId String   @map("evidence_id") @db.Uuid
+  findingId  String   @map("finding_id") @db.Uuid
+  createdBy  String   @map("created_by") @db.Uuid
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  evidence Evidence @relation(fields: [projectId, evidenceId], references: [projectId, id], onDelete: Restrict, onUpdate: Restrict)
+  finding  Finding  @relation(fields: [projectId, findingId], references: [projectId, id], onDelete: Restrict, onUpdate: Restrict)
+  creator  Owner    @relation(fields: [createdBy], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([findingId, evidenceId], map: "evidence_links_finding_id_evidence_id_key")
+  @@index([projectId, evidenceId], map: "evidence_links_project_id_evidence_id_idx")
+  @@map("evidence_links")
 }
