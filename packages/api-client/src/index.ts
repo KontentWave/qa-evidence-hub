@@ -30,6 +30,15 @@ export type ListProjectEvidenceQuery = NonNullable<
 export type EvidenceSummary = components['schemas']['EvidenceDto'];
 export type EvidenceListResponse = components['schemas']['EvidenceListResponseDto'];
 export type DiscardEvidenceResponse = components['schemas']['DiscardEvidenceResponseDto'];
+export type CreateFindingRequest = components['schemas']['CreateFindingDto'];
+export type AddFindingEvidenceLinksRequest = components['schemas']['AddFindingEvidenceLinksDto'];
+export type ListProjectFindingsQuery = NonNullable<
+  paths['/api/v1/projects/{projectId}/findings']['get']['parameters']['query']
+>;
+export type FindingSummary = components['schemas']['FindingSummaryDto'];
+export type FindingDetail = components['schemas']['FindingDetailDto'];
+export type FindingListResponse = components['schemas']['FindingListResponseDto'];
+export type FindingEvidenceLink = components['schemas']['FindingEvidenceLinkDto'];
 
 export interface CreateApiClientOptions {
   readonly baseUrl: string;

@@ -1020,6 +1020,259 @@
           "evidence"
         ]
       }
+    },
+    "/api/v1/projects/{projectId}/findings": {
+      "post": {
+        "operationId": "createProjectFinding",
+        "parameters": [
+          {
+            "name": "projectId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "example": "22222222-3333-4444-8555-666666666666",
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Session-bound anti-CSRF token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateFindingDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Open finding, links and creation event saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FindingDetailDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation failed, origin session not in project, or evidence missing, foreign or not Ready"
+          },
+          "401": {
+            "description": "Authentication is required"
+          },
+          "403": {
+            "description": "Missing or invalid Origin or X-CSRF-Token"
+          },
+          "404": {
+            "description": "Project was not found"
+          },
+          "409": {
+            "description": "Project is archived and read-only"
+          }
+        },
+        "summary": "Create an Open finding from a same-project test session with Ready evidence links",
+        "tags": [
+          "findings"
+        ]
+      },
+      "get": {
+        "operationId": "listProjectFindings",
+        "parameters": [
+          {
+            "name": "projectId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "example": "22222222-3333-4444-8555-666666666666",
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "required": false,
+            "in": "query",
+            "description": "Opaque microsecond keyset cursor returned by a previous page",
+            "schema": {
+              "maxLength": 256,
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "minimum": 1,
+              "maximum": 50,
+              "default": 50,
+              "type": "number"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Project findings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FindingListResponseDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid project ID, cursor, limit or undeclared query parameter"
+          },
+          "401": {
+            "description": "Authentication is required"
+          },
+          "404": {
+            "description": "Project was not found"
+          }
+        },
+        "summary": "List findings in a project newest-first (50 per page)",
+        "tags": [
+          "findings"
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/findings/{findingId}": {
+      "get": {
+        "operationId": "getProjectFinding",
+        "parameters": [
+          {
+            "name": "projectId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "name": "findingId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Finding details",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FindingDetailDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid project or finding ID"
+          },
+          "401": {
+            "description": "Authentication is required"
+          },
+          "404": {
+            "description": "Finding was not found in this project"
+          }
+        },
+        "summary": "Get a finding with its origin snapshot, evidence links and events",
+        "tags": [
+          "findings"
+        ]
+      }
+    },
+    "/api/v1/projects/{projectId}/findings/{findingId}/evidence-links": {
+      "post": {
+        "operationId": "addFindingEvidenceLinks",
+        "parameters": [
+          {
+            "name": "projectId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "name": "findingId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Session-bound anti-CSRF token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddFindingEvidenceLinksDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Finding with its current evidence links",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FindingDetailDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation failed or evidence missing, foreign or not Ready"
+          },
+          "401": {
+            "description": "Authentication is required"
+          },
+          "403": {
+            "description": "Missing or invalid Origin or X-CSRF-Token"
+          },
+          "404": {
+            "description": "Project or finding was not found, or parent mismatch"
+          },
+          "409": {
+            "description": "Project is archived and read-only"
+          }
+        },
+        "summary": "Link existing Ready same-project evidence to a finding idempotently",
+        "tags": [
+          "findings"
+        ]
+      }
     }
   },
   "info": {
@@ -1809,6 +2062,458 @@
         "required": [
           "items",
           "nextCursor"
+        ]
+      },
+      "CreateFindingDto": {
+        "type": "object",
+        "properties": {
+          "originSessionId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Test session in the same project where the finding was observed"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "example": "Payment submission fails"
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20000
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "Critical",
+              "High",
+              "Medium",
+              "Low"
+            ]
+          },
+          "steps": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20000
+          },
+          "expectedResult": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20000
+          },
+          "actualResult": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 20000
+          },
+          "evidenceIds": {
+            "minItems": 1,
+            "maxItems": 50,
+            "uniqueItems": true,
+            "description": "Distinct Ready evidence IDs from the same project (any session or project-wide)",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        },
+        "required": [
+          "originSessionId",
+          "title",
+          "description",
+          "severity",
+          "steps",
+          "expectedResult",
+          "actualResult",
+          "evidenceIds"
+        ]
+      },
+      "FindingOriginContextDto": {
+        "type": "object",
+        "properties": {
+          "environment": {
+            "type": "string",
+            "nullable": true
+          },
+          "device": {
+            "type": "string",
+            "nullable": true
+          },
+          "os": {
+            "type": "string",
+            "nullable": true
+          },
+          "browser": {
+            "type": "string",
+            "nullable": true
+          },
+          "buildVersion": {
+            "type": "string",
+            "nullable": true
+          }
+        },
+        "required": [
+          "environment",
+          "device",
+          "os",
+          "browser",
+          "buildVersion"
+        ]
+      },
+      "FindingOriginSessionDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "purpose": {
+            "type": "string"
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "purpose",
+          "startedAt"
+        ]
+      },
+      "LinkedEvidenceDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "Screenshot",
+              "Image",
+              "Text",
+              "URL",
+              "File"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "Pending",
+              "Ready",
+              "Failed",
+              "DeletionPending",
+              "Deleted"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "nullable": true,
+            "description": "Null once the evidence is a deletion tombstone"
+          },
+          "sessionId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "sessionPurpose": {
+            "type": "string",
+            "nullable": true
+          },
+          "submittedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "mimeType": {
+            "type": "string",
+            "nullable": true
+          },
+          "pixelWidth": {
+            "type": "number",
+            "nullable": true
+          },
+          "pixelHeight": {
+            "type": "number",
+            "nullable": true
+          },
+          "contentPath": {
+            "type": "string",
+            "nullable": true,
+            "description": "Same-origin authenticated content endpoint when state is Ready"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "state",
+          "title",
+          "sessionId",
+          "sessionPurpose",
+          "submittedAt",
+          "mimeType",
+          "pixelWidth",
+          "pixelHeight",
+          "contentPath"
+        ]
+      },
+      "FindingEvidenceLinkDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "linkedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "evidence": {
+            "$ref": "#/components/schemas/LinkedEvidenceDto"
+          }
+        },
+        "required": [
+          "id",
+          "linkedAt",
+          "evidence"
+        ]
+      },
+      "FindingEventDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "eventType": {
+            "type": "string",
+            "enum": [
+              "Created"
+            ]
+          },
+          "actorId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "occurredAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "eventType",
+          "actorId",
+          "occurredAt"
+        ]
+      },
+      "FindingDetailDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "projectId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "originSessionId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "Critical",
+              "High",
+              "Medium",
+              "Low"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "Open"
+            ]
+          },
+          "evidenceCount": {
+            "type": "number"
+          },
+          "createdBy": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "description": {
+            "type": "string"
+          },
+          "steps": {
+            "type": "string"
+          },
+          "expectedResult": {
+            "type": "string"
+          },
+          "actualResult": {
+            "type": "string"
+          },
+          "originContext": {
+            "description": "Session context copied at creation; later session edits do not change it",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/FindingOriginContextDto"
+              }
+            ]
+          },
+          "originSession": {
+            "$ref": "#/components/schemas/FindingOriginSessionDto"
+          },
+          "evidenceLinks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FindingEvidenceLinkDto"
+            }
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FindingEventDto"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "projectId",
+          "originSessionId",
+          "title",
+          "severity",
+          "status",
+          "evidenceCount",
+          "createdBy",
+          "createdAt",
+          "updatedAt",
+          "description",
+          "steps",
+          "expectedResult",
+          "actualResult",
+          "originContext",
+          "originSession",
+          "evidenceLinks",
+          "events"
+        ]
+      },
+      "FindingSummaryDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "projectId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "originSessionId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "Critical",
+              "High",
+              "Medium",
+              "Low"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "Open"
+            ]
+          },
+          "evidenceCount": {
+            "type": "number"
+          },
+          "createdBy": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "projectId",
+          "originSessionId",
+          "title",
+          "severity",
+          "status",
+          "evidenceCount",
+          "createdBy",
+          "createdAt",
+          "updatedAt"
+        ]
+      },
+      "FindingListResponseDto": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FindingSummaryDto"
+            }
+          },
+          "nextCursor": {
+            "type": "string",
+            "nullable": true,
+            "description": "Opaque cursor for older findings, or null on the final page"
+          }
+        },
+        "required": [
+          "items",
+          "nextCursor"
+        ]
+      },
+      "AddFindingEvidenceLinksDto": {
+        "type": "object",
+        "properties": {
+          "evidenceIds": {
+            "minItems": 1,
+            "maxItems": 50,
+            "uniqueItems": true,
+            "description": "Distinct Ready evidence IDs from the same project; already-linked IDs are no-ops",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        },
+        "required": [
+          "evidenceIds"
         ]
       }
     }

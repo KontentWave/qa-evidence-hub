@@ -313,6 +313,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{projectId}/findings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List findings in a project newest-first (50 per page) */
+        get: operations["listProjectFindings"];
+        put?: never;
+        /** Create an Open finding from a same-project test session with Ready evidence links */
+        post: operations["createProjectFinding"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{projectId}/findings/{findingId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get a finding with its origin snapshot, evidence links and events */
+        get: operations["getProjectFinding"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{projectId}/findings/{findingId}/evidence-links": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Link existing Ready same-project evidence to a finding idempotently */
+        post: operations["addFindingEvidenceLinks"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -604,6 +656,132 @@ export interface components {
             items: components["schemas"]["EvidenceDto"][];
             /** @description Opaque cursor for older evidence items, or null on the final page */
             nextCursor: string | null;
+        };
+        CreateFindingDto: {
+            /**
+             * Format: uuid
+             * @description Test session in the same project where the finding was observed
+             */
+            originSessionId: string;
+            /** @example Payment submission fails */
+            title: string;
+            description: string;
+            /** @enum {string} */
+            severity: "Critical" | "High" | "Medium" | "Low";
+            steps: string;
+            expectedResult: string;
+            actualResult: string;
+            /** @description Distinct Ready evidence IDs from the same project (any session or project-wide) */
+            evidenceIds: string[];
+        };
+        FindingOriginContextDto: {
+            environment: string | null;
+            device: string | null;
+            os: string | null;
+            browser: string | null;
+            buildVersion: string | null;
+        };
+        FindingOriginSessionDto: {
+            /** Format: uuid */
+            id: string;
+            purpose: string;
+            /** Format: date-time */
+            startedAt: string;
+        };
+        LinkedEvidenceDto: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            kind: "Screenshot" | "Image" | "Text" | "URL" | "File";
+            /** @enum {string} */
+            state: "Pending" | "Ready" | "Failed" | "DeletionPending" | "Deleted";
+            /** @description Null once the evidence is a deletion tombstone */
+            title: string | null;
+            /** Format: uuid */
+            sessionId: string | null;
+            sessionPurpose: string | null;
+            /** Format: date-time */
+            submittedAt: string;
+            mimeType: string | null;
+            pixelWidth: number | null;
+            pixelHeight: number | null;
+            /** @description Same-origin authenticated content endpoint when state is Ready */
+            contentPath: string | null;
+        };
+        FindingEvidenceLinkDto: {
+            /** Format: uuid */
+            id: string;
+            /** Format: date-time */
+            linkedAt: string;
+            evidence: components["schemas"]["LinkedEvidenceDto"];
+        };
+        FindingEventDto: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            eventType: "Created";
+            /** Format: uuid */
+            actorId: string;
+            /** Format: date-time */
+            occurredAt: string;
+        };
+        FindingDetailDto: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            projectId: string;
+            /** Format: uuid */
+            originSessionId: string;
+            title: string;
+            /** @enum {string} */
+            severity: "Critical" | "High" | "Medium" | "Low";
+            /** @enum {string} */
+            status: "Open";
+            evidenceCount: number;
+            /** Format: uuid */
+            createdBy: string;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+            description: string;
+            steps: string;
+            expectedResult: string;
+            actualResult: string;
+            /** @description Session context copied at creation; later session edits do not change it */
+            originContext: components["schemas"]["FindingOriginContextDto"];
+            originSession: components["schemas"]["FindingOriginSessionDto"];
+            evidenceLinks: components["schemas"]["FindingEvidenceLinkDto"][];
+            events: components["schemas"]["FindingEventDto"][];
+        };
+        FindingSummaryDto: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            projectId: string;
+            /** Format: uuid */
+            originSessionId: string;
+            title: string;
+            /** @enum {string} */
+            severity: "Critical" | "High" | "Medium" | "Low";
+            /** @enum {string} */
+            status: "Open";
+            evidenceCount: number;
+            /** Format: uuid */
+            createdBy: string;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        FindingListResponseDto: {
+            items: components["schemas"]["FindingSummaryDto"][];
+            /** @description Opaque cursor for older findings, or null on the final page */
+            nextCursor: string | null;
+        };
+        AddFindingEvidenceLinksDto: {
+            /** @description Distinct Ready evidence IDs from the same project; already-linked IDs are no-ops */
+            evidenceIds: string[];
         };
     };
     responses: never;
@@ -1571,6 +1749,226 @@ export interface operations {
             };
             /** @description Ready evidence content was not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    listProjectFindings: {
+        parameters: {
+            query?: {
+                /** @description Opaque microsecond keyset cursor returned by a previous page */
+                cursor?: string;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                projectId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Project findings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FindingListResponseDto"];
+                };
+            };
+            /** @description Invalid project ID, cursor, limit or undeclared query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication is required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Project was not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    createProjectFinding: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Session-bound anti-CSRF token */
+                "X-CSRF-Token": string;
+            };
+            path: {
+                projectId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateFindingDto"];
+            };
+        };
+        responses: {
+            /** @description Open finding, links and creation event saved */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FindingDetailDto"];
+                };
+            };
+            /** @description Validation failed, origin session not in project, or evidence missing, foreign or not Ready */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication is required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid Origin or X-CSRF-Token */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Project was not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Project is archived and read-only */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getProjectFinding: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: string;
+                findingId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Finding details */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FindingDetailDto"];
+                };
+            };
+            /** @description Invalid project or finding ID */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication is required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Finding was not found in this project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    addFindingEvidenceLinks: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Session-bound anti-CSRF token */
+                "X-CSRF-Token": string;
+            };
+            path: {
+                projectId: string;
+                findingId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddFindingEvidenceLinksDto"];
+            };
+        };
+        responses: {
+            /** @description Finding with its current evidence links */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FindingDetailDto"];
+                };
+            };
+            /** @description Validation failed or evidence missing, foreign or not Ready */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication is required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid Origin or X-CSRF-Token */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Project or finding was not found, or parent mismatch */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Project is archived and read-only */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
