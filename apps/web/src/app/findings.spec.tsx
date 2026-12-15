@@ -1,0 +1,436 @@
+import type { EvidenceSummary, FindingDetail } from '@qa-evidence-hub/api-client';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import FindingDetailPage from '../../app/clients/[clientId]/projects/[projectId]/findings/[findingId]/page';
+import NewFindingPage from '../../app/clients/[clientId]/projects/[projectId]/findings/new/page';
+import FindingListPage from '../../app/clients/[clientId]/projects/[projectId]/findings/page';
+import { CreateFindingForm } from '../components/create-finding-form';
+import { LinkFindingEvidenceForm } from '../components/link-finding-evidence-form';
+import * as apiModule from '../lib/api';
+
+const OWNER = {
+  id: '11111111-2222-4333-8444-555555555555',
+  loginIdentifier: 'owner@synthetic.invalid',
+  timezone: 'Europe/Bratislava',
+};
+const CLIENT_ID = '22222222-3333-4444-8555-666666666666';
+const PROJECT_ID = '33333333-4444-4555-8666-777777777777';
+const SESSION_ID = '44444444-5555-4666-8777-888888888888';
+const OLD_SESSION_ID = '44444444-5555-4666-8777-888888888880';
+const FINDING_ID = '55555555-6666-4777-8888-999999999999';
+const EVIDENCE_NEW = '66666666-7777-4888-8999-aaaaaaaaaaaa';
+const EVIDENCE_OLD = '66666666-7777-4888-8999-aaaaaaaaaaab';
+const EVIDENCE_DELETED = '66666666-7777-4888-8999-aaaaaaaaaaac';
+
+function evidence(id: string, title: string, sessionId: string | null = SESSION_ID): EvidenceSummary {
+  return {
+    id,
+    operationId: null,
+    projectId: PROJECT_ID,
+    sessionId,
+    kind: 'Screenshot',
+    state: 'Ready',
+    title,
+    description: null,
+    sourceLabel: null,
+    tags: [],
+    capturedAt: null,
+    submittedAt: '2026-12-01T09:00:00.000Z',
+    sanitizedUrl: null,
+    pageTitle: null,
+    viewport: null,
+    testedBrowser: null,
+    mimeType: 'image/png',
+    byteSize: 100,
+    sha256: 'a'.repeat(64),
+    pixelWidth: 10,
+    pixelHeight: 10,
+    contentPath: `/api/v1/evidence/${id}/content`,
+  };
+}
+
+const SESSION = {
+  id: SESSION_ID,
+  projectId: PROJECT_ID,
+  purpose: 'Regression 1',
+  startedAt: '2026-12-01T09:00:00.000Z',
+  endedAt: null,
+  environment: 'staging',
+  device: null,
+  os: null,
+  browser: 'Firefox',
+  buildVersion: null,
+  notes: null,
+  createdAt: '2026-12-01T09:00:00.000Z',
+  updatedAt: '2026-12-01T09:00:00.000Z',
+};
+
+const DETAIL: FindingDetail = {
+  id: FINDING_ID,
+  projectId: PROJECT_ID,
+  originSessionId: SESSION_ID,
+  title: '<script>alert(1)</script> Payment fails',
+  severity: 'High',
+  status: 'Open',
+  evidenceCount: 2,
+  createdBy: OWNER.id,
+  createdAt: '2026-12-01T09:30:00.000Z',
+  updatedAt: '2026-12-01T09:30:00.000Z',
+  description: 'Submitting payment shows an error',
+  steps: 'Open checkout\nSubmit',
+  expectedResult: 'Order confirmed',
+  actualResult: 'Error shown',
+  originContext: { environment: 'staging', device: null, os: null, browser: 'Firefox', buildVersion: null },
+  originSession: { id: SESSION_ID, purpose: 'Regression 1', startedAt: '2026-12-01T09:00:00.000Z' },
+  evidenceLinks: [
+    {
+      id: 'link-1',
+      linkedAt: '2026-12-01T09:30:00.000Z',
+      evidence: {
+        id: EVIDENCE_NEW,
+        kind: 'Screenshot',
+        state: 'Ready',
+        title: 'Payment error',
+        sessionId: null,
+        sessionPurpose: null,
+        submittedAt: '2026-12-01T09:00:00.000Z',
+        mimeType: 'image/png',
+        pixelWidth: 10,
+        pixelHeight: 10,
+        contentPath: `/api/v1/evidence/${EVIDENCE_NEW}/content`,
+      },
+    },
+    {
+      id: 'link-2',
+      linkedAt: '2026-12-01T09:31:00.000Z',
+      evidence: {
+        id: EVIDENCE_DELETED,
+        kind: 'Screenshot',
+        state: 'Deleted',
+        title: null,
+        sessionId: SESSION_ID,
+        sessionPurpose: 'Regression 1',
+        submittedAt: '2026-12-01T09:00:00.000Z',
+        mimeType: null,
+        pixelWidth: null,
+        pixelHeight: null,
+        contentPath: null,
+      },
+    },
+  ],
+  events: [{ id: 'event-1', eventType: 'Created', actorId: OWNER.id, occurredAt: '2026-12-01T09:30:00.000Z' }],
+};
+
+function mockProjectContext(status: 'Active' | 'Archived' = 'Active') {
+  vi.spyOn(apiModule, 'requireAuthenticatedOwner').mockResolvedValue(OWNER);
+  vi.spyOn(apiModule, 'getRawSessionCookie').mockResolvedValue('a'.repeat(43));
+  vi.spyOn(apiModule, 'fetchClientDetailForOwner').mockResolvedValue({
+    kind: 'ok',
+    data: { id: CLIENT_ID, name: 'Example Client', notes: null, createdAt: SESSION.createdAt, updatedAt: SESSION.createdAt },
+  });
+  vi.spyOn(apiModule, 'fetchClientProjectDetailForOwner').mockResolvedValue({
+    kind: 'ok',
+    data: {
+      id: PROJECT_ID,
+      clientId: CLIENT_ID,
+      name: 'Checkout QA',
+      status,
+      description: null,
+      testingContext: null,
+      instructions: null,
+      createdAt: SESSION.createdAt,
+      updatedAt: SESSION.createdAt,
+    },
+  });
+}
+
+function jsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+}
+
+function renderCreateForm(fetchImpl: typeof globalThis.fetch, onNavigate = vi.fn()) {
+  render(
+    <CreateFindingForm
+      clientId={CLIENT_ID}
+      defaultSessionId={SESSION_ID}
+      fetchImpl={fetchImpl}
+      initialEvidence={[evidence(EVIDENCE_NEW, 'Newest capture')]}
+      initialEvidenceCursor="evidence_cursor_1"
+      initialSessions={[SESSION]}
+      initialSessionsCursor="session_cursor_1"
+      onNavigate={onNavigate}
+      ownerTimezone="Europe/Bratislava"
+      projectId={PROJECT_ID}
+    />,
+  );
+  return onNavigate;
+}
+
+function fillRequiredText(): void {
+  fireEvent.change(screen.getByLabelText('Finding title'), { target: { value: 'Payment fails' } });
+  fireEvent.change(screen.getByLabelText('Severity'), { target: { value: 'High' } });
+  fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'Error shown' } });
+  fireEvent.change(screen.getByLabelText('Steps to reproduce'), { target: { value: 'Submit' } });
+  fireEvent.change(screen.getByLabelText('Expected result'), { target: { value: 'Order confirmed' } });
+  fireEvent.change(screen.getByLabelText('Actual result'), { target: { value: 'Error' } });
+}
+
+describe('P1-06 finding pages and accessible forms', () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it('redirects anonymous finding list, form and detail requests before fetching protected data', async () => {
+    vi.spyOn(apiModule, 'requireAuthenticatedOwner').mockImplementation(async () => {
+      throw new Error('NEXT_REDIRECT:/login');
+    });
+    const detailSpy = vi.spyOn(apiModule, 'fetchProjectFindingDetailForOwner');
+    const listSpy = vi.spyOn(apiModule, 'fetchProjectFindingsForOwner');
+    const params = Promise.resolve({ clientId: CLIENT_ID, projectId: PROJECT_ID });
+    await expect(FindingListPage({ params })).rejects.toThrow('NEXT_REDIRECT:/login');
+    await expect(NewFindingPage({ params })).rejects.toThrow('NEXT_REDIRECT:/login');
+    await expect(
+      FindingDetailPage({ params: Promise.resolve({ clientId: CLIENT_ID, projectId: PROJECT_ID, findingId: FINDING_ID }) }),
+    ).rejects.toThrow('NEXT_REDIRECT:/login');
+    expect(detailSpy).not.toHaveBeenCalled();
+    expect(listSpy).not.toHaveBeenCalled();
+  });
+
+  it('renders the saved snapshot, origin session, private images, tombstones and history as escaped text in owner time', async () => {
+    mockProjectContext();
+    vi.spyOn(apiModule, 'fetchProjectFindingDetailForOwner').mockResolvedValue({ kind: 'ok', data: DETAIL });
+    vi.spyOn(apiModule, 'fetchProjectSessionsForOwner').mockResolvedValue({
+      kind: 'ok',
+      data: { items: [SESSION], nextCursor: null },
+    });
+    vi.spyOn(apiModule, 'fetchProjectEvidenceForOwner').mockResolvedValue({
+      kind: 'ok',
+      data: { items: [evidence(EVIDENCE_NEW, 'Payment error'), evidence(EVIDENCE_OLD, 'Unlinked capture')], nextCursor: null },
+    });
+
+    const { container } = render(
+      await FindingDetailPage({
+        params: Promise.resolve({ clientId: CLIENT_ID, projectId: PROJECT_ID, findingId: FINDING_ID }),
+      }),
+    );
+    expect(container.querySelector('script')).toBeNull();
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe(DETAIL.title);
+    expect(screen.getAllByRole('link', { name: 'Regression 1' })[0]!.getAttribute('href')).toBe(
+      `/clients/${CLIENT_ID}/projects/${PROJECT_ID}/sessions/${SESSION_ID}`,
+    );
+    expect(screen.getByText('Firefox')).toBeTruthy();
+    expect(screen.getAllByText('Not recorded in the origin session')).toHaveLength(3);
+    expect(screen.getByRole('img', { name: 'Payment error' }).getAttribute('src')).toBe(
+      `/api/v1/evidence/${EVIDENCE_NEW}/content`,
+    );
+    expect(screen.getByText(/Deleted — the screenshot was removed/)).toBeTruthy();
+    expect(screen.getByText(/Created as Open by owner@synthetic.invalid/)).toBeTruthy();
+    // 09:30Z is 10:30 CET in Europe/Bratislava.
+    expect(screen.getAllByText('2026-12-01 10:30 (Europe/Bratislava)').length).toBeGreaterThan(0);
+    // Already-linked evidence is not offered again.
+    expect(screen.queryByLabelText(/Screenshot: Payment error/)).toBeNull();
+    expect(screen.getByRole('checkbox', { name: /Unlinked capture/ })).toBeTruthy();
+  });
+
+  it('lists findings with stable older/newest pagination links', async () => {
+    mockProjectContext();
+    const listSpy = vi.spyOn(apiModule, 'fetchProjectFindingsForOwner').mockResolvedValue({
+      kind: 'ok',
+      data: { items: [{ ...DETAIL }], nextCursor: 'older_cursor' },
+    });
+    render(
+      await FindingListPage({
+        params: Promise.resolve({ clientId: CLIENT_ID, projectId: PROJECT_ID }),
+        searchParams: Promise.resolve({ cursor: 'current_cursor' }),
+      }),
+    );
+    expect(listSpy).toHaveBeenCalledWith(PROJECT_ID, 'a'.repeat(43), { cursor: 'current_cursor' });
+    const base = `/clients/${CLIENT_ID}/projects/${PROJECT_ID}`;
+    expect(screen.getByRole('link', { name: DETAIL.title }).getAttribute('href')).toBe(`${base}/findings/${FINDING_ID}`);
+    expect(screen.getByRole('link', { name: 'Older findings' }).getAttribute('href')).toBe(
+      `${base}/findings?cursor=older_cursor`,
+    );
+    expect(screen.getByRole('link', { name: 'Newest findings' }).getAttribute('href')).toBe(`${base}/findings`);
+    expect(screen.getByText(/Severity: High · Evidence links: 2/)).toBeTruthy();
+  });
+
+  it('preselects an older origin session requested from a session page and blocks archived projects', async () => {
+    mockProjectContext();
+    vi.spyOn(apiModule, 'fetchProjectSessionsForOwner').mockResolvedValue({
+      kind: 'ok',
+      data: { items: [SESSION], nextCursor: null },
+    });
+    vi.spyOn(apiModule, 'fetchProjectEvidenceForOwner').mockResolvedValue({ kind: 'ok', data: { items: [], nextCursor: null } });
+    vi.spyOn(apiModule, 'fetchProjectSessionDetailForOwner').mockResolvedValue({
+      kind: 'ok',
+      data: { ...SESSION, id: OLD_SESSION_ID, purpose: 'Old regression' },
+    });
+    render(
+      await NewFindingPage({
+        params: Promise.resolve({ clientId: CLIENT_ID, projectId: PROJECT_ID }),
+        searchParams: Promise.resolve({ sessionId: OLD_SESSION_ID }),
+      }),
+    );
+    expect((screen.getByLabelText('Origin test session') as HTMLSelectElement).value).toBe(OLD_SESSION_ID);
+    cleanup();
+
+    mockProjectContext('Archived');
+    render(await NewFindingPage({ params: Promise.resolve({ clientId: CLIENT_ID, projectId: PROJECT_ID }) }));
+    expect(screen.getByText(/archived and read-only/)).toBeTruthy();
+    expect(screen.queryByLabelText('Finding title')).toBeNull();
+  });
+
+  it('focuses a linked error summary on invalid input and keeps entered values and selections', async () => {
+    const fetchImpl = vi.fn<typeof globalThis.fetch>();
+    renderCreateForm(fetchImpl);
+    fireEvent.change(screen.getByLabelText('Finding title'), { target: { value: 'Draft title' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+
+    const summary = await screen.findByRole('alert');
+    expect(document.activeElement).toBe(summary);
+    const links = [...summary.querySelectorAll('a')].map((a) => a.getAttribute('href'));
+    expect(links).toEqual([
+      '#finding-severity',
+      '#finding-description',
+      '#finding-steps',
+      '#finding-expected-result',
+      '#finding-actual-result',
+      '#finding-evidence',
+    ]);
+    expect((screen.getByLabelText('Finding title') as HTMLInputElement).value).toBe('Draft title');
+    expect(screen.getByLabelText('Finding title').getAttribute('aria-invalid')).toBeNull();
+    expect(screen.getByLabelText('Description').getAttribute('aria-invalid')).toBe('true');
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('keeps selections across older evidence and session pages, maps server field errors, and navigates after creation', async () => {
+    const fetchImpl = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/evidence?cursor=evidence_cursor_1')) {
+        return jsonResponse(200, { items: [evidence(EVIDENCE_OLD, 'Older capture', OLD_SESSION_ID)], nextCursor: null });
+      }
+      if (url.includes('/sessions?cursor=session_cursor_1')) {
+        return jsonResponse(200, { items: [{ ...SESSION, id: OLD_SESSION_ID, purpose: 'Old regression' }], nextCursor: null });
+      }
+      if (url === '/api/v1/auth/csrf') {
+        return jsonResponse(200, { csrfToken: 'csrf-token' });
+      }
+      if (url.endsWith('/findings') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { title: string; evidenceIds: string[] };
+        expect(body.evidenceIds).toEqual([EVIDENCE_NEW, EVIDENCE_OLD]);
+        if (body.title === 'Rejected title') {
+          return jsonResponse(400, {
+            code: 'BAD_REQUEST',
+            message: 'Request validation failed.',
+            fieldErrors: [{ field: 'evidenceIds', issues: ['Property "evidenceIds" failed "readySameProjectEvidence" validation.'] }],
+          });
+        }
+        return jsonResponse(201, { id: FINDING_ID });
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    const onNavigate = renderCreateForm(fetchImpl);
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /Newest capture/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Load older evidence' }));
+    const older = await screen.findByRole('checkbox', { name: /Older capture/ });
+    expect((screen.getByRole('checkbox', { name: /Newest capture/ }) as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByText(/Earlier selections are kept/)).toBeTruthy();
+    fireEvent.click(older);
+    expect(screen.queryByRole('button', { name: 'Load older evidence' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load older sessions' }));
+    await screen.findByRole('option', { name: /Old regression/ });
+    expect(screen.getByText(/Older capture/).textContent).toBeTruthy();
+
+    fillRequiredText();
+    fireEvent.change(screen.getByLabelText('Finding title'), { target: { value: 'Rejected title' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+    const summary = await screen.findByRole('alert');
+    await waitFor(() => expect(document.activeElement).toBe(summary));
+    expect(summary.textContent).toContain('no longer Ready or do not belong to this project');
+    expect((screen.getByLabelText('Actual result') as HTMLTextAreaElement).value).toBe('Error');
+    expect((older as HTMLInputElement).checked).toBe(true);
+
+    fireEvent.change(screen.getByLabelText('Finding title'), { target: { value: 'Payment fails' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+    });
+    await waitFor(() =>
+      expect(onNavigate).toHaveBeenCalledWith(`/clients/${CLIENT_ID}/projects/${PROJECT_ID}/findings/${FINDING_ID}`),
+    );
+  });
+
+  it('distinguishes expired login, CSRF refresh, archived projects and connectivity failures', async () => {
+    const statuses = [401, 403, 409, 404];
+    let call = 0;
+    const fetchImpl = vi.fn<typeof globalThis.fetch>(async (input) => {
+      if (String(input) === '/api/v1/auth/csrf') return jsonResponse(200, { csrfToken: 'csrf-token' });
+      const status = statuses[call++];
+      if (status === undefined) throw new TypeError('network down');
+      return jsonResponse(status, { code: 'X', message: 'x' });
+    });
+    const onNavigate = renderCreateForm(fetchImpl);
+    fireEvent.click(screen.getByRole('checkbox', { name: /Newest capture/ }));
+    fillRequiredText();
+    const submit = async () =>
+      act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+      });
+    await submit();
+    await waitFor(() => expect(onNavigate).toHaveBeenCalledWith('/login'));
+    await submit();
+    expect((await screen.findByRole('alert')).textContent).toContain('security token expired');
+    await submit();
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('archived'));
+    await submit();
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('could not be found'));
+    await submit();
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('entries are kept'));
+    expect((screen.getByLabelText('Finding title') as HTMLInputElement).value).toBe('Payment fails');
+  });
+
+  it('links additional existing evidence from the detail page and reports atomic rejection with focus', async () => {
+    const posted: string[][] = [];
+    const fetchImpl = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      if (String(input) === '/api/v1/auth/csrf') return jsonResponse(200, { csrfToken: 'csrf-token' });
+      const body = JSON.parse(String(init?.body)) as { evidenceIds: string[] };
+      posted.push(body.evidenceIds);
+      return posted.length === 1
+        ? jsonResponse(400, { code: 'BAD_REQUEST', fieldErrors: [{ field: 'evidenceIds', issues: ['x'] }] })
+        : jsonResponse(200, DETAIL);
+    });
+    const onNavigate = vi.fn();
+    render(
+      <LinkFindingEvidenceForm
+        fetchImpl={fetchImpl}
+        findingId={FINDING_ID}
+        initialEvidence={[evidence(EVIDENCE_NEW, 'Already linked'), evidence(EVIDENCE_OLD, 'Reusable capture', null)]}
+        initialEvidenceCursor={null}
+        linkedEvidenceIds={[EVIDENCE_NEW]}
+        onNavigate={onNavigate}
+        ownerTimezone="Europe/Bratislava"
+        projectId={PROJECT_ID}
+        returnPath="/back"
+        sessionLabelsById={{}}
+      />,
+    );
+    expect(screen.queryByRole('checkbox', { name: /Already linked/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Link selected evidence' }));
+    expect(document.activeElement).toBe(await screen.findByRole('alert'));
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /Reusable capture/ }));
+    expect(screen.getByText(/Project-wide \(no session\)/)).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Link selected evidence' }));
+    });
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Nothing was linked'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Link selected evidence' }));
+    });
+    await waitFor(() => expect(onNavigate).toHaveBeenCalledWith('/back'));
+    expect(posted).toEqual([[EVIDENCE_OLD], [EVIDENCE_OLD]]);
+  });
+});
