@@ -315,6 +315,51 @@
       "rationale": "Official postgres:19-bookworm (Debian 12.15, latest 2026-11-24 Docker Hub build) has not yet rebuilt against glibc 2.36-9+deb12u15 (CVE-2026-136270, OUTPUT_CHARSET not sanitized for AT_SECURE programs, published 2026-12-08; local-privilege-escalation class that needs control of the environment of a setuid program). PostgreSQL runs unexposed on internal:true data_net on synthetic data only; remove once upstream postgres:19-bookworm ships glibc 2.36-9+deb12u15."
     },
     {
+      "imageRole": "postgres",
+      "kind": "vulnerability",
+      "target": "usr/local/bin/gosu",
+      "pkgName": "stdlib",
+      "installedVersion": "v1.24.6",
+      "vulnerabilityIds": [
+        "CVE-2026-97044",
+        "CVE-2026-97047",
+        "CVE-2026-97048",
+        "CVE-2026-97049",
+        "CVE-2026-97053"
+      ],
+      "reviewedAt": "2026-12-16",
+      "reviewedBy": "KontentWave",
+      "expiresOn": "2027-01-15",
+      "docRef": ".github/docs/runbook.md#4-dependency-and-container-vulnerability-policy",
+      "rationale": "Go stdlib advisories published 2026-12-10 (IDNA hostname conversion, net/http ReverseProxy trailers, mime/multipart and Content-Disposition parsing, net/http client HTTPS-proxy connection pooling). Upstream postgres:19-bookworm (including the 2026-12-16 rebuild) still ships gosu built with Go 1.24.6; gosu executes only local setuid/setgid/execve privilege drops at container startup on the internal data_net network and never invokes Go net/http, mime, IDNA or proxy client code. Remove once upstream ships gosu built with Go >= 1.26.12."
+    },
+    {
+      "imageRole": "postgres",
+      "kind": "vulnerability",
+      "target": "/scan/postgres.tar (debian 12.15)",
+      "pkgName": "login",
+      "installedVersion": "1:4.13+dfsg1-1+deb12u2",
+      "vulnerabilityIds": ["CVE-2026-150246"],
+      "reviewedAt": "2026-12-16",
+      "reviewedBy": "KontentWave",
+      "expiresOn": "2027-01-15",
+      "docRef": ".github/docs/runbook.md#4-dependency-and-container-vulnerability-policy",
+      "rationale": "shadow-utils --prefix argument confusion (published 2026-12-15) is a local-privilege-escalation class that needs a privileged process to pass an attacker-controlled argument to account-management utilities. Upstream postgres:19-bookworm (including the 2026-12-16 rebuild) has not yet rebuilt against shadow 1:4.13.1+dfsg1-0+deb12u1; the container runs no account-management utilities or AccountsService at runtime, is unexposed on internal:true data_net and holds synthetic data only. Remove once upstream ships the fixed shadow packages."
+    },
+    {
+      "imageRole": "postgres",
+      "kind": "vulnerability",
+      "target": "/scan/postgres.tar (debian 12.15)",
+      "pkgName": "passwd",
+      "installedVersion": "1:4.13+dfsg1-1+deb12u2",
+      "vulnerabilityIds": ["CVE-2026-150246"],
+      "reviewedAt": "2026-12-16",
+      "reviewedBy": "KontentWave",
+      "expiresOn": "2027-01-15",
+      "docRef": ".github/docs/runbook.md#4-dependency-and-container-vulnerability-policy",
+      "rationale": "shadow-utils --prefix argument confusion (published 2026-12-15) is a local-privilege-escalation class that needs a privileged process to pass an attacker-controlled argument to account-management utilities. Upstream postgres:19-bookworm (including the 2026-12-16 rebuild) has not yet rebuilt against shadow 1:4.13.1+dfsg1-0+deb12u1; the container runs no account-management utilities or AccountsService at runtime, is unexposed on internal:true data_net and holds synthetic data only. Remove once upstream ships the fixed shadow packages."
+    },
+    {
       "imageRole": "nginx",
       "kind": "vulnerability",
       "target": "/scan/nginx.tar (alpine 3.24.4)",
