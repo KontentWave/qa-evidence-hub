@@ -49,14 +49,22 @@ export class FindingsController {
     summary: 'Create an Open finding from a same-project test session with Ready evidence links',
   })
   @ApiHeader({ name: 'X-CSRF-Token', required: true, description: 'Session-bound anti-CSRF token' })
-  @ApiCreatedResponse({ description: 'Open finding, links and creation event saved', type: FindingDetailDto })
+  @ApiCreatedResponse({
+    description:
+      'Open finding, links and creation event saved, or original finding returned on an identical submissionId replay',
+    type: FindingDetailDto,
+  })
   @ApiBadRequestResponse({
-    description: 'Validation failed, origin session not in project, or evidence missing, foreign or not Ready',
+    description:
+      'Validation failed, submissionId missing or malformed, origin session not in project, or evidence missing, foreign or not Ready',
   })
   @ApiUnauthorizedResponse({ description: 'Authentication is required' })
   @ApiForbiddenResponse({ description: 'Missing or invalid Origin or X-CSRF-Token' })
   @ApiNotFoundResponse({ description: 'Project was not found' })
-  @ApiConflictResponse({ description: 'Project is archived and read-only' })
+  @ApiConflictResponse({
+    description:
+      'Project is archived and read-only (code CONFLICT), or submissionId was already used with different finding input or project (code FINDING_SUBMISSION_CONFLICT)',
+  })
   public async createFinding(
     @Param() params: ProjectIdParamDto,
     @Query() _query: EmptyQueryDto,

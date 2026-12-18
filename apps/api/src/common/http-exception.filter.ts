@@ -2,6 +2,7 @@ import {
   type ArgumentsHost,
   BadRequestException,
   Catch,
+  ConflictException,
   type ExceptionFilter,
   HttpException,
   HttpStatus,
@@ -52,6 +53,18 @@ export class EvidenceOperationException extends HttpException {
   constructor(options: EvidenceOperationErrorOptions) {
     super(options.message, options.status);
     this.details = options;
+  }
+}
+
+export const FINDING_SUBMISSION_CONFLICT_CODE = 'FINDING_SUBMISSION_CONFLICT';
+
+export class FindingSubmissionConflictException extends ConflictException {
+  public readonly code = FINDING_SUBMISSION_CONFLICT_CODE;
+  public readonly safeMessage =
+    'This finding submission ID was already used with different finding details or in another project.';
+
+  constructor() {
+    super('Finding submission ID conflict.');
   }
 }
 
@@ -125,6 +138,15 @@ export class HttpExceptionFilter implements ExceptionFilter {
         body.state = exception.details.state;
       }
       response.status(exception.getStatus()).json(body);
+      return;
+    }
+
+    if (exception instanceof FindingSubmissionConflictException) {
+      const body: ApiErrorBody = {
+        code: exception.code,
+        message: exception.safeMessage,
+      };
+      response.status(HttpStatus.CONFLICT).json(body);
       return;
     }
 

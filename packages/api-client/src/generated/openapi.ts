@@ -660,6 +660,11 @@ export interface components {
         CreateFindingDto: {
             /**
              * Format: uuid
+             * @description Client-generated idempotency UUID for this logical finding creation attempt
+             */
+            submissionId: string;
+            /**
+             * Format: uuid
              * @description Test session in the same project where the finding was observed
              */
             originSessionId: string;
@@ -1821,7 +1826,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Open finding, links and creation event saved */
+            /** @description Open finding, links and creation event saved, or original finding returned on an identical submissionId replay */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -1830,7 +1835,7 @@ export interface operations {
                     "application/json": components["schemas"]["FindingDetailDto"];
                 };
             };
-            /** @description Validation failed, origin session not in project, or evidence missing, foreign or not Ready */
+            /** @description Validation failed, submissionId missing or malformed, origin session not in project, or evidence missing, foreign or not Ready */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -1858,7 +1863,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Project is archived and read-only */
+            /** @description Project is archived and read-only (code CONFLICT), or submissionId was already used with different finding input or project (code FINDING_SUBMISSION_CONFLICT) */
             409: {
                 headers: {
                     [name: string]: unknown;

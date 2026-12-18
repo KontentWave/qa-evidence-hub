@@ -1,8 +1,17 @@
 import crypto from 'node:crypto';
-import { ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  ConflictException,
+  Inject,
+  Injectable,
+  InternalServerErrorException,
+  NotFoundException,
+} from '@nestjs/common';
 import { Prisma, ProjectStatus } from '@prisma/client';
 import type { AuthenticatedActor } from '../auth/auth.decorators';
-import { RequestValidationException } from '../common/http-exception.filter';
+import {
+  FindingSubmissionConflictException,
+  RequestValidationException,
+} from '../common/http-exception.filter';
 import {
   assertAuthorizedDomainActor,
   assertValidUuidField,
@@ -24,6 +33,7 @@ import {
 } from './findings.dto';
 
 export interface CreateFindingInput {
+  readonly submissionId?: string;
   readonly originSessionId?: string;
   readonly title: string;
   readonly description: string;
@@ -32,6 +42,18 @@ export interface CreateFindingInput {
   readonly expectedResult: string;
   readonly actualResult: string;
   readonly evidenceIds: readonly string[];
+}
+
+export interface NormalizedFindingCreationInput {
+  readonly projectId: string;
+  readonly originSessionId: string;
+  readonly title: string;
+  readonly description: string;
+  readonly severity: FindingSeverityValue;
+  readonly steps: string;
+  readonly expectedResult: string;
+  readonly actualResult: string;
+  readonly sortedEvidenceIds: readonly string[];
 }
 
 export interface AddEvidenceLinksInput {
@@ -112,6 +134,24 @@ export function normalizeEvidenceSelection(raw: unknown): string[] {
   return normalized;
 }
 
+export function computeFindingSubmissionFingerprint(
+  input: NormalizedFindingCreationInput,
+): string {
+  const canonical = JSON.stringify([
+    'qaeh-finding-create-v1',
+    input.projectId,
+    input.originSessionId,
+    input.title,
+    input.description,
+    input.severity,
+    input.steps,
+    input.expectedResult,
+    input.actualResult,
+    input.sortedEvidenceIds,
+  ]);
+  return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
 function normalizeSeverity(raw: unknown): FindingSeverityValue {
   if (typeof raw !== 'string' || !(FINDING_SEVERITIES as readonly string[]).includes(raw)) {
     throw fieldError('severity', 'isIn');
@@ -167,6 +207,10 @@ export class FindingsService {
   ): Promise<FindingDetailDto> {
     assertAuthorizedDomainActor(actor);
     const projectId = assertValidUuidField('projectId', rawProjectId).toLowerCase();
+    const submissionId = assertValidUuidField(
+      'submissionId',
+      input.submissionId ?? '',
+    ).toLowerCase();
     const originSessionId = assertValidUuidField(
       'originSessionId',
       input.originSessionId ?? '',
@@ -190,10 +234,54 @@ export class FindingsService {
       LONG_TEXT_MAX_LENGTH,
     );
     const evidenceIds = normalizeEvidenceSelection(input.evidenceIds);
+    const sortedEvidenceIds = [...evidenceIds].sort();
+    const submissionFingerprint = computeFindingSubmissionFingerprint({
+      projectId,
+      originSessionId,
+      title,
+      description,
+      severity,
+      steps,
+      expectedResult,
+      actualResult,
+      sortedEvidenceIds,
+    });
     const findingId = crypto.randomUUID();
 
-    await this.prismaService.client.$transaction(async (tx) => {
+    return this.prismaService.client.$transaction(async (tx) => {
+      await tx.$executeRaw`
+        SELECT pg_advisory_xact_lock(
+          hashtextextended(${`${actor.ownerId}:${submissionId}`}::text, 0::bigint)
+        )
+      `;
+
       await this.lockActiveProject(tx, projectId);
+
+      const existingRows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          projectId: string;
+          submissionFingerprint: string | null;
+        }>
+      >`
+        SELECT
+          "id",
+          "project_id" AS "projectId",
+          "submission_fingerprint" AS "submissionFingerprint"
+        FROM "findings"
+        WHERE "created_by" = ${actor.ownerId}::uuid
+          AND "submission_id" = ${submissionId}::uuid
+      `;
+      const existing = existingRows[0];
+      if (existing) {
+        if (
+          existing.projectId.toLowerCase() !== projectId ||
+          existing.submissionFingerprint !== submissionFingerprint
+        ) {
+          throw new FindingSubmissionConflictException();
+        }
+        return this.loadRequiredFindingDetail(tx, projectId, existing.id.toLowerCase());
+      }
 
       const sessions = await tx.$queryRaw<
         Array<{
@@ -214,24 +302,26 @@ export class FindingsService {
         throw fieldError('originSessionId', 'sameProjectSession');
       }
 
-      await this.assertLinkableEvidence(tx, actor, projectId, evidenceIds);
+      await this.assertLinkableEvidence(tx, actor, projectId, sortedEvidenceIds);
 
       await tx.$executeRaw`
         INSERT INTO "findings" (
-          "id", "project_id", "origin_session_id", "title", "description", "severity",
+          "id", "project_id", "origin_session_id", "submission_id", "submission_fingerprint",
+          "title", "description", "severity",
           "steps", "expected_result", "actual_result", "status",
           "origin_environment", "origin_device", "origin_os", "origin_browser",
           "origin_build_version", "created_by", "created_at", "updated_at"
         ) VALUES (
-          ${findingId}::uuid, ${projectId}::uuid, ${originSessionId}::uuid, ${title},
-          ${description}, ${severity}::"finding_severity", ${steps}, ${expectedResult},
+          ${findingId}::uuid, ${projectId}::uuid, ${originSessionId}::uuid,
+          ${submissionId}::uuid, ${submissionFingerprint},
+          ${title}, ${description}, ${severity}::"finding_severity", ${steps}, ${expectedResult},
           ${actualResult}, 'Open'::"finding_status",
           ${session.environment}, ${session.device}, ${session.os}, ${session.browser},
           ${session.buildVersion}, ${actor.ownerId}::uuid, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
         )
       `;
 
-      await this.insertLinks(tx, actor, projectId, findingId, evidenceIds);
+      await this.insertLinks(tx, actor, projectId, findingId, sortedEvidenceIds);
 
       await tx.$executeRaw`
         INSERT INTO "finding_events" ("id", "finding_id", "actor_id", "event_type", "occurred_at")
@@ -240,9 +330,9 @@ export class FindingsService {
           'Created'::"finding_event_type", CURRENT_TIMESTAMP
         )
       `;
-    });
 
-    return this.getFinding(actor, projectId, findingId);
+      return this.loadRequiredFindingDetail(tx, projectId, findingId);
+    });
   }
 
   public async addEvidenceLinks(
@@ -349,7 +439,31 @@ export class FindingsService {
     const projectId = assertValidUuidField('projectId', rawProjectId).toLowerCase();
     const findingId = assertValidUuidField('findingId', rawFindingId).toLowerCase();
 
-    const row = await this.prismaService.client.finding.findFirst({
+    const detail = await this.findFindingDetail(this.prismaService.client, projectId, findingId);
+    if (!detail) {
+      throw new NotFoundException();
+    }
+    return detail;
+  }
+
+  private async loadRequiredFindingDetail(
+    db: Pick<TransactionClient, 'finding'>,
+    projectId: string,
+    findingId: string,
+  ): Promise<FindingDetailDto> {
+    const detail = await this.findFindingDetail(db, projectId, findingId);
+    if (!detail) {
+      throw new InternalServerErrorException();
+    }
+    return detail;
+  }
+
+  private async findFindingDetail(
+    db: Pick<TransactionClient, 'finding'>,
+    projectId: string,
+    findingId: string,
+  ): Promise<FindingDetailDto | null> {
+    const row = await db.finding.findFirst({
       where: { id: findingId, projectId },
       include: {
         originSession: { select: { id: true, purpose: true, startedAt: true } },
@@ -376,7 +490,7 @@ export class FindingsService {
       },
     });
     if (!row) {
-      throw new NotFoundException();
+      return null;
     }
 
     return {

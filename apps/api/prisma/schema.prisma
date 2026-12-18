@@ -255,24 +255,26 @@ enum FindingEventType {
 }
 
 model Finding {
-  id                 String          @id @default(uuid()) @db.Uuid
-  projectId          String          @map("project_id") @db.Uuid
-  originSessionId    String          @map("origin_session_id") @db.Uuid
-  title              String          @db.VarChar(200)
-  description        String          @db.Text
-  severity           FindingSeverity
-  steps              String          @db.Text
-  expectedResult     String          @map("expected_result") @db.Text
-  actualResult       String          @map("actual_result") @db.Text
-  status             FindingStatus   @default(Open)
-  originEnvironment  String?         @map("origin_environment") @db.VarChar(200)
-  originDevice       String?         @map("origin_device") @db.VarChar(200)
-  originOs           String?         @map("origin_os") @db.VarChar(200)
-  originBrowser      String?         @map("origin_browser") @db.VarChar(200)
-  originBuildVersion String?         @map("origin_build_version") @db.VarChar(200)
-  createdBy          String          @map("created_by") @db.Uuid
-  createdAt          DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt          DateTime        @updatedAt @map("updated_at") @db.Timestamptz(6)
+  id                    String          @id @default(uuid()) @db.Uuid
+  projectId             String          @map("project_id") @db.Uuid
+  originSessionId       String          @map("origin_session_id") @db.Uuid
+  submissionId          String?         @map("submission_id") @db.Uuid
+  submissionFingerprint String?         @map("submission_fingerprint") @db.VarChar(64)
+  title                 String          @db.VarChar(200)
+  description           String          @db.Text
+  severity              FindingSeverity
+  steps                 String          @db.Text
+  expectedResult        String          @map("expected_result") @db.Text
+  actualResult          String          @map("actual_result") @db.Text
+  status                FindingStatus   @default(Open)
+  originEnvironment     String?         @map("origin_environment") @db.VarChar(200)
+  originDevice          String?         @map("origin_device") @db.VarChar(200)
+  originOs              String?         @map("origin_os") @db.VarChar(200)
+  originBrowser         String?         @map("origin_browser") @db.VarChar(200)
+  originBuildVersion    String?         @map("origin_build_version") @db.VarChar(200)
+  createdBy             String          @map("created_by") @db.Uuid
+  createdAt             DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt             DateTime        @updatedAt @map("updated_at") @db.Timestamptz(6)
 
   project       Project        @relation(fields: [projectId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   originSession TestSession    @relation(fields: [projectId, originSessionId], references: [projectId, id], onDelete: Restrict, onUpdate: Restrict)
@@ -281,6 +283,7 @@ model Finding {
   evidenceLinks EvidenceLink[]
 
   @@unique([projectId, id], map: "findings_project_id_id_key")
+  @@unique([createdBy, submissionId], map: "findings_created_by_submission_id_key")
   @@index([projectId, createdAt(sort: Desc), id(sort: Desc)], map: "findings_project_id_created_at_id_idx")
   @@index([projectId, originSessionId], map: "findings_project_id_origin_session_id_idx")
   @@map("findings")

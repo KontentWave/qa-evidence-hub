@@ -1057,7 +1057,7 @@
         },
         "responses": {
           "201": {
-            "description": "Open finding, links and creation event saved",
+            "description": "Open finding, links and creation event saved, or original finding returned on an identical submissionId replay",
             "content": {
               "application/json": {
                 "schema": {
@@ -1067,7 +1067,7 @@
             }
           },
           "400": {
-            "description": "Validation failed, origin session not in project, or evidence missing, foreign or not Ready"
+            "description": "Validation failed, submissionId missing or malformed, origin session not in project, or evidence missing, foreign or not Ready"
           },
           "401": {
             "description": "Authentication is required"
@@ -1079,7 +1079,7 @@
             "description": "Project was not found"
           },
           "409": {
-            "description": "Project is archived and read-only"
+            "description": "Project is archived and read-only (code CONFLICT), or submissionId was already used with different finding input or project (code FINDING_SUBMISSION_CONFLICT)"
           }
         },
         "summary": "Create an Open finding from a same-project test session with Ready evidence links",
@@ -2067,6 +2067,11 @@
       "CreateFindingDto": {
         "type": "object",
         "properties": {
+          "submissionId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Client-generated idempotency UUID for this logical finding creation attempt"
+          },
           "originSessionId": {
             "type": "string",
             "format": "uuid",
@@ -2120,6 +2125,7 @@
           }
         },
         "required": [
+          "submissionId",
           "originSessionId",
           "title",
           "description",

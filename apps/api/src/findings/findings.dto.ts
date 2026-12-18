@@ -50,6 +50,14 @@ export class ProjectFindingParamsDto {
 export class CreateFindingDto {
   @ApiProperty({
     format: 'uuid',
+    description: 'Client-generated idempotency UUID for this logical finding creation attempt',
+  })
+  @Transform(({ value }: { value: unknown }) => lowercaseUuid(value))
+  @IsUUID()
+  public submissionId!: string;
+
+  @ApiProperty({
+    format: 'uuid',
     description: 'Test session in the same project where the finding was observed',
   })
   @Transform(({ value }: { value: unknown }) => lowercaseUuid(value))
