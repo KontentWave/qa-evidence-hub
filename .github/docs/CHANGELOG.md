@@ -17,7 +17,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- Regenerated `apps/api/openapi.json` and `packages/api-client/src/generated/openapi.ts` for required `CreateFindingDto.submissionId`, reconciled stale PR `#56` (`ed2ff22`, `0.6.0` on `2026-12-15`) status in `.github/docs/project_sheet.md` while keeping the new follow-up PR separate, and updated `.github/docs/plugin_integration_map.md` and `.github/docs/runbook.md` §7–§8.
+- Regenerated `apps/api/openapi.json` and `packages/api-client/src/generated/openapi.ts` for required `CreateFindingDto.submissionId`, reconciled stale PR `#56` (`ed2ff22`, `0.6.0` on `2026-12-15`) status in `.github/docs/project_sheet.md` while keeping PR `#59` separate, and updated `.github/docs/plugin_integration_map.md` and `.github/docs/runbook.md` §4, §7–§8.
+
+### Security
+
+- Recorded owner-approved, `nginx`-only, target/package/installedVersion/CVE-pinned 30-day (`2026-12-18` -> `2027-01-17`) container scan exceptions in `scripts/container-scan-exceptions.json` and `.github/docs/runbook.md` §4 (`busybox`, `busybox-binsh`, `ssl_client` `@ 1.37.0-r31` in `/scan/nginx.tar (alpine 3.24.4)`: `CVE-2026-124747` BusyBox `wget` FTP resume overflow, fixed in `1.37.0-r35`, and `CVE-2026-38754` BusyBox `ash` `ifsbreakup()` DoS, fixed in `1.37.0-r33`; `7c436f4`, finding `P106-RV-03`). Upstream Docker Hub `nginx:1.31-alpine-slim` (`sha256:16e1ee26...`, `1.31.11-alpine-slim`, checked `2026-12-18`) still ships `busybox 1.37.0-r31`; remove once upstream ships `>= 1.37.0-r35`. Earlier `postgres` (`2026-12-27`–`2026-12-29`) and `nginx` (`2027-01-02`) expiries were not extended; recorded in audit run [20261218T151351Z-7c436f4](./audit/20261218T151351Z-7c436f4/README.md).
 
 ## [0.6.0] - 2026-12-15
 
