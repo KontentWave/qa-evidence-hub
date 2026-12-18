@@ -272,11 +272,17 @@ Reconciliation outcomes (sanitized counts and operation UUIDs only — never raw
 - Migration `20261129000000_evidence_and_upload_operations` is **strictly additive**: it creates enums (`evidence_kind`, `evidence_state`, `upload_operation_status`, `upload_attempt_state`), tables (`evidence`, `evidence_upload_operations`, `evidence_upload_attempts`), indexes, and `enforce_upload_operation_immutability()` without altering or dropping any `P1-01`–`P1-04` column or constraint on `owners`, `auth_sessions`, `clients`, `projects`, or `test_sessions`.
 - **Application rollback before real data:** Reverting `api` and `web` images to the prior `P1-04` digest leaves the additive `evidence*` tables dormant without breaking `P1-03` auth or `P1-04` client/project/session queries, provided no `evidence` rows hold `ON DELETE RESTRICT` references to rows being deleted (and Phase 1 forbids destructive client/project/session deletion). Never run destructive `DROP TABLE` down-migrations on environments holding evidence; full backup/restore and post-restore `DeletionPending` cleanup procedures are delivered and rehearsed in `P1-12` (`F04`).
 
+### Schema Compatibility and Rollback Notes (`20261215000000_findings_and_evidence_links` & `20261218000000_finding_submission_idempotency`)
+
+- Migration `20261215000000_findings_and_evidence_links` creates `findings`, `finding_events`, and `evidence_links` plus their immutability and `FOR SHARE` Ready-check triggers without altering `P1-01`–`P1-05` tables.
+- Migration `20261218000000_finding_submission_idempotency` is **additive and backward-compatible with existing rows**: it adds nullable `submission_id UUID` and `submission_fingerprint VARCHAR(64)` to `findings`, `UNIQUE (created_by, submission_id)`, `CHECK ((submission_id IS NULL) = (submission_fingerprint IS NULL))`, `CHECK (submission_fingerprint IS NULL OR submission_fingerprint ~ '^[0-9a-f]{64}$')`, and extends `enforce_finding_origin_immutability()` so neither column can be modified after insert. Pre-migration rows keep `NULL`/`NULL` without rewrite.
+- **Application rollback before real data:** Reverting `api` and `web` images from `0.6.1` to `0.6.0` (`ed2ff22`) remains compatible with the `20261218000000` schema because both columns are nullable and paired `NULL` values satisfy all constraints. Never run destructive `DROP COLUMN` or `DROP TABLE` statements on environments holding engagement findings; use pre-release backups and isolated restore (`P1-12` / `F04`).
+
 ---
 
 ## 8. Deferred Operational Sections (`P1-11`–`P1-12` — Not Yet Implemented)
 
-The following production runbook sections remain **unimplemented** at the end of `P1-05` and must be delivered and rehearsed before any real client data enters the system:
+The following production runbook sections remain **unimplemented** at the end of `P1-06` and must be delivered and rehearsed before any real client data enters the system:
 
 - **`P1-11` (`F03`):** Ansible VPS provisioning (`infra/ansible/site.yml`), Vault key custody, TLS renewal, host Compose secret-file rotation, and live private Cloudflare R2 bucket configuration & contract verification.
 - **`P1-12` (`F04`):** Digest-pinned VPS deployment (`scripts/deploy.sh`, `scripts/smoke.sh`), encrypted off-VPS backups (`scripts/backup.sh`), isolated restore and post-restore deletion cleanup (`scripts/restore.sh`), rehearsed rollback (`scripts/rollback.sh`), resource limits, RTO/RPO targets, and external HTTPS/host alert thresholds.

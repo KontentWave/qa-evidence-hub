@@ -4,6 +4,21 @@ All notable changes to QA Evidence Hub are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-1.0 versions (`0.x.y`) reflect active Phase 1 development on synthetic data only; real client data remains unauthorized until `F03`–`F04` and the section 8 production audit verdict pass in `P1-13`.
 
+## [0.6.1] - 2026-12-18
+
+### Fixed (`P1-06` `AC03` Follow-Up — Prevent Duplicate Findings on Retry)
+
+- Made finding creation (`POST /api/v1/projects/:projectId/findings`) retry-safe across lost responses, network drops, server errors, and concurrent replays: required and validated `CreateFindingDto.submissionId` (UUID, kept separate from the server-generated `finding.id`), added forward migration `20261218000000_finding_submission_idempotency` (`UNIQUE (created_by, submission_id)`, paired SHA-256 `submission_fingerprint` checks, and `enforce_finding_origin_immutability()` guarding both columns while preserving pre-migration `NULL`/`NULL` rows), serialized concurrent replays per `(ownerId, submissionId)` via `pg_advisory_xact_lock`, built the returned `FindingDetailDto` inside the creation transaction (`tx.finding.findFirst`) so an internal detail-read failure rolls back the finding, links, and `Created` event, returned the original finding on an identical replay (including reordered `evidenceIds`, updated session fields, or later `evidence_links`) without new writes, and rejected changed-content or cross-project `submissionId` reuse with `409 { code: "FINDING_SUBMISSION_CONFLICT", ... }` preserved by `HttpExceptionFilter` without leaking cross-project data.
+- Updated `CreateFindingForm` (`apps/web/src/components/create-finding-form.tsx`) and `EvidencePicker` (`apps/web/src/components/evidence-picker.tsx`) to generate one Web Crypto UUID `submissionId` per save attempt, retain `submissionId` and the submitted field/screenshot snapshot strictly in memory across network drops, `5xx` responses, and unreadable `201` bodies (reloading clears unsaved drafts; browser storage and logs are never used), lock inputs against silent changes and block overlapping submits while an outcome is unconfirmed, unlock fields after confirmed `400` validation rejections, generate a fresh `submissionId` for intentional separate findings even with identical content, and distinguish `409 FINDING_SUBMISSION_CONFLICT` from archived-project `409 CONFLICT`.
+
+### Added
+
+- Red-first regressions and coverage: Nginx/Playwright dropped-`201` retry test in `e2e/finding-management.spec.ts`, server-side `finding.findFirst` rollback + retry and `8`-way concurrent/reordered/conflicting/cross-project/legacy-row PostgreSQL 19 tests in `apps/api/test/evidence-link.spec.ts` (`15/15`), unit fingerprint/filter tests in `apps/api/src/findings/findings.spec.ts` (`99.28%` lines / `100%` branches on `findings.service.ts`), focused RTL form tests in `apps/web/src/app/findings.spec.tsx`, migration inventory updates in `apps/api/test/health-readiness.integration.spec.ts` and `scripts/test-db-isolation.test.mjs`, and audit run [20261218T144625Z-4e23272](./audit/20261218T144625Z-4e23272/README.md).
+
+### Changed
+
+- Regenerated `apps/api/openapi.json` and `packages/api-client/src/generated/openapi.ts` for required `CreateFindingDto.submissionId`, reconciled stale PR `#56` (`ed2ff22`, `0.6.0` on `2026-12-15`) status in `.github/docs/project_sheet.md` while keeping the new follow-up PR separate, and updated `.github/docs/plugin_integration_map.md` and `.github/docs/runbook.md` §7–§8.
+
 ## [0.6.0] - 2026-12-15
 
 ### Added (`P1-06` — Findings and Reusable Same-Project Evidence Links)
