@@ -317,7 +317,12 @@ describe('P1-06 finding pages and accessible forms', () => {
         return jsonResponse(200, { csrfToken: 'csrf-token' });
       }
       if (url.endsWith('/findings') && init?.method === 'POST') {
-        const body = JSON.parse(String(init.body)) as { title: string; evidenceIds: string[] };
+        const body = JSON.parse(String(init.body)) as {
+          submissionId: string;
+          title: string;
+          evidenceIds: string[];
+        };
+        expect(body.submissionId).toMatch(/^[0-9a-f-]{36}$/i);
         expect(body.evidenceIds).toEqual([EVIDENCE_NEW, EVIDENCE_OLD]);
         if (body.title === 'Rejected title') {
           return jsonResponse(400, {
@@ -457,5 +462,225 @@ describe('P1-06 finding pages and accessible forms', () => {
     });
     await waitFor(() => expect(onNavigate).toHaveBeenCalledWith('/back'));
     expect(posted).toEqual([[EVIDENCE_OLD], [EVIDENCE_OLD]]);
+  });
+
+  it('reuses one submissionId across network drops, 5xx errors and unreadable 201 responses, blocks overlapping submits and silent edits while unresolved, and keeps drafts out of storage and logs', async () => {
+    const localSetSpy = vi.spyOn(Storage.prototype, 'setItem');
+    const logSpy = vi.spyOn(console, 'log');
+    const warnSpy = vi.spyOn(console, 'warn');
+    const errorSpy = vi.spyOn(console, 'error');
+
+    let resolveFirstPost!: (res: Response) => void;
+    const firstPostGate = new Promise<Response>((resolve) => {
+      resolveFirstPost = resolve;
+    });
+
+    const postedBodies: Array<{
+      submissionId: string;
+      title: string;
+      evidenceIds: string[];
+    }> = [];
+    let attempt = 0;
+
+    const fetchImpl = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      if (String(input) === '/api/v1/auth/csrf') {
+        return jsonResponse(200, { csrfToken: 'csrf-token' });
+      }
+      attempt += 1;
+      postedBodies.push(
+        JSON.parse(String(init?.body)) as {
+          submissionId: string;
+          title: string;
+          evidenceIds: string[];
+        },
+      );
+      if (attempt === 1) {
+        return firstPostGate;
+      }
+      if (attempt === 2) {
+        throw new TypeError('connection reset');
+      }
+      if (attempt === 3) {
+        return new Response('{"truncated":', {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return jsonResponse(201, { id: FINDING_ID });
+    });
+
+    const onNavigate = renderCreateForm(fetchImpl);
+    fireEvent.click(screen.getByRole('checkbox', { name: /Newest capture/ }));
+    fillRequiredText();
+
+    const form = screen.getByRole('button', { name: 'Save finding' }).closest('form')!;
+    // Fire two synchronous submits while attempt 1 is in flight; only one POST may dispatch.
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+    await waitFor(() => expect(postedBodies).toHaveLength(1));
+
+    await act(async () => {
+      resolveFirstPost(jsonResponse(503, { code: 'SERVICE_UNAVAILABLE', message: 'Busy' }));
+    });
+
+    const summaryAfter503 = await screen.findByRole('alert');
+    await waitFor(() => expect(document.activeElement).toBe(summaryAfter503));
+    expect(summaryAfter503.textContent).toContain('uncertain');
+    expect(summaryAfter503.textContent).toContain('same submission ID');
+    expect(summaryAfter503.textContent).toContain('reloading clears them');
+    expect(screen.getByRole('button', { name: 'Retry saving finding' })).toBeTruthy();
+
+    // Inputs and checkboxes are locked while unresolved; synthetic change events must not mutate retained payload.
+    const titleInput = screen.getByLabelText('Finding title') as HTMLInputElement;
+    const newestCheckbox = screen.getByRole('checkbox', { name: /Newest capture/ }) as HTMLInputElement;
+    expect(titleInput.disabled).toBe(true);
+    expect(newestCheckbox.disabled).toBe(true);
+    fireEvent.change(titleInput, { target: { value: 'Silent mutation attempt' } });
+    fireEvent.click(newestCheckbox);
+    expect(titleInput.value).toBe('Payment fails');
+    expect(newestCheckbox.checked).toBe(true);
+
+    // Retry 2: network drop -> still retains same submissionId and payload.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Retry saving finding' }));
+    });
+    expect(screen.getByRole('alert').textContent).toContain('connection to the workspace service was lost');
+
+    // Retry 3: unreadable 201 body -> still retains same submissionId and payload.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Retry saving finding' }));
+    });
+    expect(screen.getByRole('alert').textContent).toContain('unreadable confirmation');
+
+    // Retry 4: valid 201 -> navigates to original finding detail.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Retry saving finding' }));
+    });
+    await waitFor(() =>
+      expect(onNavigate).toHaveBeenCalledWith(
+        `/clients/${CLIENT_ID}/projects/${PROJECT_ID}/findings/${FINDING_ID}`,
+      ),
+    );
+
+    expect(postedBodies).toHaveLength(4);
+    const firstSubmissionId = postedBodies[0]!.submissionId;
+    expect(firstSubmissionId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(postedBodies.map((b) => b.submissionId)).toEqual([
+      firstSubmissionId,
+      firstSubmissionId,
+      firstSubmissionId,
+      firstSubmissionId,
+    ]);
+    expect(postedBodies.every((b) => b.title === 'Payment fails')).toBe(true);
+    expect(postedBodies.every((b) => b.evidenceIds[0] === EVIDENCE_NEW)).toBe(true);
+
+    expect(localSetSpy).not.toHaveBeenCalled();
+    expect(logSpy).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it('unlocks editing after confirmed 400 validation rejection, generates a distinct submissionId for an intentional identical finding, and distinguishes FINDING_SUBMISSION_CONFLICT from archived-project 409 with focus', async () => {
+    const seenSubmissionIds: string[] = [];
+    let mode: 'reject400' | 'ok1' | 'ok2' | 'subConflict' | 'archivedConflict' | 'ok3' = 'reject400';
+
+    const fetchImpl = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      if (String(input) === '/api/v1/auth/csrf') {
+        return jsonResponse(200, { csrfToken: 'csrf-token' });
+      }
+      const parsed = JSON.parse(String(init?.body)) as { submissionId: string; title: string };
+      seenSubmissionIds.push(parsed.submissionId);
+
+      switch (mode) {
+        case 'reject400':
+          return jsonResponse(400, {
+            code: 'BAD_REQUEST',
+            message: 'Request validation failed.',
+            fieldErrors: [{ field: 'title', issues: ['Property "title" failed "minLength" validation.'] }],
+          });
+        case 'ok1':
+          return jsonResponse(201, { id: FINDING_ID });
+        case 'ok2':
+          return jsonResponse(201, { id: '55555555-6666-4777-8888-999999999990' });
+        case 'subConflict':
+          return jsonResponse(409, {
+            code: 'FINDING_SUBMISSION_CONFLICT',
+            message:
+              'This finding submission ID was already used with different finding details or in another project.',
+          });
+        case 'archivedConflict':
+          return jsonResponse(409, {
+            code: 'CONFLICT',
+            message: 'Request conflicts with current resource state.',
+          });
+        case 'ok3':
+          return jsonResponse(201, { id: '55555555-6666-4777-8888-999999999991' });
+      }
+    });
+
+    const onNavigate = renderCreateForm(fetchImpl);
+    fireEvent.click(screen.getByRole('checkbox', { name: /Newest capture/ }));
+    fillRequiredText();
+
+    // 1. Confirmed 400 validation rejection leaves fields unlocked for correction.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+    });
+    const validationAlert = await screen.findByRole('alert');
+    await waitFor(() => expect(document.activeElement).toBe(validationAlert));
+    const titleInput = screen.getByLabelText('Finding title') as HTMLInputElement;
+    expect(titleInput.disabled).toBe(false);
+    fireEvent.change(titleInput, { target: { value: 'Corrected payment failure' } });
+    expect(titleInput.value).toBe('Corrected payment failure');
+
+    // 2. Corrected save succeeds.
+    mode = 'ok1';
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+    });
+    expect(onNavigate).toHaveBeenLastCalledWith(
+      `/clients/${CLIENT_ID}/projects/${PROJECT_ID}/findings/${FINDING_ID}`,
+    );
+
+    // 3. An intentional second save with identical content gets a fresh submissionId.
+    mode = 'ok2';
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+    });
+    expect(onNavigate).toHaveBeenLastCalledWith(
+      `/clients/${CLIENT_ID}/projects/${PROJECT_ID}/findings/55555555-6666-4777-8888-999999999990`,
+    );
+    expect(seenSubmissionIds[2]).not.toBe(seenSubmissionIds[1]);
+
+    // 4. FINDING_SUBMISSION_CONFLICT (409) focuses a distinct conflict message and requires explicit reset before saving as new.
+    mode = 'subConflict';
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+    });
+    const conflictAlert = await screen.findByRole('alert');
+    await waitFor(() => expect(document.activeElement).toBe(conflictAlert));
+    expect(conflictAlert.textContent).toContain('submission ID was already used with different finding details');
+    expect(conflictAlert.textContent).not.toContain('archived');
+    expect((screen.getByRole('button', { name: 'Save finding' }) as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start a new finding submission' }));
+    expect((screen.getByRole('button', { name: 'Save finding' }) as HTMLButtonElement).disabled).toBe(false);
+
+    // 5. Archived-project 409 (CONFLICT) shows the archived-project message without the submission-conflict reset button.
+    mode = 'archivedConflict';
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+    });
+    const archivedAlert = await screen.findByRole('alert');
+    await waitFor(() => expect(document.activeElement).toBe(archivedAlert));
+    expect(archivedAlert.textContent).toContain('This project is archived and cannot receive new findings.');
+    expect(screen.queryByRole('button', { name: 'Start a new finding submission' })).toBeNull();
+
+    mode = 'ok3';
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+    });
+    expect(seenSubmissionIds).toHaveLength(6);
+    expect(new Set(seenSubmissionIds).size).toBe(6);
   });
 });

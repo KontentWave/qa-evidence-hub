@@ -8,13 +8,14 @@ import { Test } from '@nestjs/testing';
 import pg from 'pg';
 import sharp from 'sharp';
 import request from 'supertest';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/app.setup';
 import { validateApiEnv } from '../src/config/env.validation';
 import { EVIDENCE_STORAGE_PORT } from '../src/evidence/evidence-storage.port';
 import { EvidenceService } from '../src/evidence/evidence.service';
 import type { FakeEvidenceStorageAdapter } from '../src/evidence/fake-evidence-storage.adapter';
+import { PrismaService } from '../src/prisma/prisma.service';
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 const PROVISION_SCRIPT = path.join(REPO_ROOT, 'scripts', 'provision-owner.ts');
@@ -151,6 +152,7 @@ describe('evidence-link integration (P1-06 AC03/AC07)', () => {
 
   async function createFinding(overrides: Record<string, unknown> = {}, projectId = fx.projectA) {
     return mutate(request(server()).post(`/api/v1/projects/${projectId}/findings`)).send({
+      submissionId: crypto.randomUUID(),
       originSessionId: fx.sessionA1,
       ...VALID_FINDING,
       evidenceIds: [fx.readyA1],
@@ -312,18 +314,107 @@ describe('evidence-link integration (P1-06 AC03/AC07)', () => {
       CREATE TRIGGER "p106_test_fail_event_trg" BEFORE INSERT ON "finding_events"
         FOR EACH ROW EXECUTE FUNCTION "p106_test_fail_event"();
     `);
+    const sharedSubmissionId = crypto.randomUUID();
     try {
-      const res = await createFinding({ evidenceIds: [fx.readyA1, fx.readyA2] });
+      const res = await createFinding({
+        submissionId: sharedSubmissionId,
+        evidenceIds: [fx.readyA1, fx.readyA2],
+      });
       expect(res.status).toBe(500);
       expect(res.body).toEqual({ code: 'INTERNAL_ERROR', message: 'An unexpected error occurred.' });
       expect(await counts()).toEqual({ findings: 0, links: 0, events: 0 });
     } finally {
+      await queryDrop();
+    }
+    const retried = await createFinding({
+      submissionId: sharedSubmissionId,
+      evidenceIds: [fx.readyA1, fx.readyA2],
+    });
+    expect(retried.status).toBe(201);
+    expect(await counts()).toEqual({ findings: 1, links: 2, events: 1 });
+
+    async function queryDrop() {
       await pgClient.query(`
         DROP TRIGGER IF EXISTS "p106_test_fail_event_trg" ON "finding_events";
         DROP FUNCTION IF EXISTS "p106_test_fail_event"();
       `);
     }
-    expect((await createFinding()).status).toBe(201);
+  });
+
+  it('rolls back the finding, links and Created event when the detail read inside createFinding fails, then succeeds cleanly on retry', async () => {
+    const prisma = app.get(PrismaService);
+    let failNextDetailRead = true;
+    const origFindFirst = prisma.client.finding.findFirst.bind(prisma.client.finding);
+    const findFirstSpy = vi.spyOn(prisma.client.finding, 'findFirst').mockImplementation(((
+      ...args: Parameters<typeof origFindFirst>
+    ) => {
+      if (failNextDetailRead) {
+        failNextDetailRead = false;
+        return Promise.reject(new Error('simulated post-insert detail-read failure'));
+      }
+      return origFindFirst(...args);
+    }) as typeof origFindFirst);
+
+    const origTransaction = prisma.client.$transaction.bind(prisma.client);
+    const txSpy = vi.spyOn(prisma.client, '$transaction').mockImplementation((async (
+      fn: unknown,
+      options?: unknown,
+    ) => {
+      if (typeof fn !== 'function') {
+        return origTransaction(fn as never, options as never);
+      }
+      return origTransaction(async (tx) => {
+        const txProxy = new Proxy(tx, {
+          get(target, prop, receiver) {
+            const val = Reflect.get(target, prop, receiver);
+            if (prop === 'finding' && val && typeof val === 'object') {
+              return new Proxy(val, {
+                get(fTarget, fProp, fReceiver) {
+                  const fVal = Reflect.get(fTarget, fProp, fReceiver);
+                  if (fProp === 'findFirst' && typeof fVal === 'function') {
+                    return (...fArgs: unknown[]) => {
+                      if (failNextDetailRead) {
+                        failNextDetailRead = false;
+                        return Promise.reject(new Error('simulated post-insert detail-read failure'));
+                      }
+                      return Reflect.apply(fVal, fTarget, fArgs);
+                    };
+                  }
+                  return fVal;
+                },
+              });
+            }
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+        return (fn as (t: typeof tx) => Promise<unknown>)(txProxy);
+      }, options as never);
+    }) as typeof origTransaction);
+
+    const sharedSubmissionId = crypto.randomUUID();
+    try {
+      const failedAttempt = await createFinding({
+        submissionId: sharedSubmissionId,
+        evidenceIds: [fx.readyA1, fx.readyA2],
+      });
+      expect(failedAttempt.status).toBe(500);
+      expect(failedAttempt.body).toEqual({
+        code: 'INTERNAL_ERROR',
+        message: 'An unexpected error occurred.',
+      });
+      expect(await counts()).toEqual({ findings: 0, links: 0, events: 0 });
+
+      const retryAttempt = await createFinding({
+        submissionId: sharedSubmissionId,
+        evidenceIds: [fx.readyA1, fx.readyA2],
+      });
+      expect(retryAttempt.status).toBe(201);
+      expect(retryAttempt.body.id).not.toBe(sharedSubmissionId);
+      expect(await counts()).toEqual({ findings: 1, links: 2, events: 1 });
+    } finally {
+      findFirstSpy.mockRestore();
+      txSpy.mockRestore();
+    }
   });
 
   it('rejects missing, foreign and non-Ready evidence atomically even in mixed selections, while allowing other-session and project-wide Ready evidence', async () => {
@@ -353,6 +444,9 @@ describe('evidence-link integration (P1-06 AC03/AC07)', () => {
 
   it('rejects invalid, foreign or missing origin sessions and invalid DTOs with stable field errors', async () => {
     const cases: Array<[Record<string, unknown>, string, string]> = [
+      [{ submissionId: undefined }, 'submissionId', 'isUuid'],
+      [{ submissionId: 'not-a-uuid' }, 'submissionId', 'isUuid'],
+      [{ submissionId: '   ' }, 'submissionId', 'isUuid'],
       [{ originSessionId: fx.sessionB1 }, 'originSessionId', 'sameProjectSession'],
       [{ originSessionId: crypto.randomUUID() }, 'originSessionId', 'sameProjectSession'],
       [{ originSessionId: 'not-a-uuid' }, 'originSessionId', 'isUuid'],
@@ -413,7 +507,12 @@ describe('evidence-link integration (P1-06 AC03/AC07)', () => {
     }
 
     const url = `/api/v1/projects/${fx.projectA}/findings`;
-    const body = { originSessionId: fx.sessionA1, ...VALID_FINDING, evidenceIds: [fx.readyA2] };
+    const body = {
+      submissionId: crypto.randomUUID(),
+      originSessionId: fx.sessionA1,
+      ...VALID_FINDING,
+      evidenceIds: [fx.readyA2],
+    };
     const cookie = cookieHeader(fx.jar);
     const rejected = await Promise.all([
       request(server()).post(url).send(body),
@@ -614,5 +713,292 @@ describe('evidence-link integration (P1-06 AC03/AC07)', () => {
       await other.end();
     }
     expect(await counts()).toEqual({ findings: 1, links: 2, events: 1 });
+  });
+
+  it('resolves simultaneous and sequential submissionId retries with reordered selections, session edits and later links without new writes, while allowing intentional identical findings under distinct submissionIds', async () => {
+    const before = await storageAndQuota();
+    const submissionId = crypto.randomUUID();
+
+    const simultaneous = await Promise.all(
+      Array.from({ length: 8 }, (_, idx) =>
+        createFinding({
+          submissionId: idx % 2 === 0 ? submissionId : submissionId.toUpperCase(),
+          title: idx % 3 === 0 ? `  ${VALID_FINDING.title}  ` : VALID_FINDING.title,
+          evidenceIds: idx % 2 === 0 ? [fx.readyA1, fx.readyA2] : [fx.readyA2, fx.readyA1],
+        }),
+      ),
+    );
+    expect(simultaneous.every((res) => res.status === 201)).toBe(true);
+    const returnedIds = new Set(simultaneous.map((res) => res.body.id as string));
+    expect(returnedIds.size).toBe(1);
+    const findingId = [...returnedIds][0]!;
+    expect(findingId).not.toBe(submissionId);
+    expect(await counts()).toEqual({ findings: 1, links: 2, events: 1 });
+
+    const initialMeta = await pgClient.query<{
+      submission_id: string;
+      submission_fingerprint: string;
+    }>(
+      `SELECT "submission_id", "submission_fingerprint" FROM "findings" WHERE "id" = $1`,
+      [findingId],
+    );
+    expect(initialMeta.rows[0]!.submission_id).toBe(submissionId);
+    expect(initialMeta.rows[0]!.submission_fingerprint).toMatch(/^[0-9a-f]{64}$/);
+
+    // Mutate the origin session and add a later evidence link; an identical creation replay must still succeed without writing.
+    await pgClient.query(
+      `UPDATE "test_sessions"
+       SET "environment" = 'production', "browser" = 'Safari 18', "build_version" = '2026.12.99'
+       WHERE "id" = $1`,
+      [fx.sessionA1],
+    );
+    const extraLinkRes = await mutate(
+      request(server()).post(`/api/v1/projects/${fx.projectA}/findings/${findingId}/evidence-links`),
+    ).send({ evidenceIds: [fx.readyAProjectWide] });
+    expect(extraLinkRes.status).toBe(200);
+    expect(await counts()).toEqual({ findings: 1, links: 3, events: 1 });
+
+    const replayAfterChanges = await createFinding({
+      submissionId,
+      evidenceIds: [fx.readyA2, fx.readyA1],
+    });
+    expect(replayAfterChanges.status).toBe(201);
+    expect(replayAfterChanges.body.id).toBe(findingId);
+    expect(replayAfterChanges.body.originContext).toEqual({
+      environment: 'staging',
+      device: null,
+      os: null,
+      browser: 'Firefox 133',
+      buildVersion: '2026.12.1',
+    });
+    expect(replayAfterChanges.body.events).toHaveLength(1);
+    expect(replayAfterChanges.body.evidenceCount).toBe(3);
+    expect(await counts()).toEqual({ findings: 1, links: 3, events: 1 });
+
+    const afterReplayMeta = await pgClient.query<{ submission_fingerprint: string }>(
+      `SELECT "submission_fingerprint" FROM "findings" WHERE "id" = $1`,
+      [findingId],
+    );
+    expect(afterReplayMeta.rows[0]!.submission_fingerprint).toBe(
+      initialMeta.rows[0]!.submission_fingerprint,
+    );
+
+    // Two intentional identical findings under different submissionIds must never deduplicate by content alone.
+    const intentionalOne = await createFinding({
+      submissionId: crypto.randomUUID(),
+      evidenceIds: [fx.readyA1, fx.readyA2],
+    });
+    const intentionalTwo = await createFinding({
+      submissionId: crypto.randomUUID(),
+      evidenceIds: [fx.readyA1, fx.readyA2],
+    });
+    expect(intentionalOne.status).toBe(201);
+    expect(intentionalTwo.status).toBe(201);
+    expect(intentionalOne.body.id).not.toBe(findingId);
+    expect(intentionalTwo.body.id).not.toBe(findingId);
+    expect(intentionalTwo.body.id).not.toBe(intentionalOne.body.id);
+    expect(await counts()).toEqual({ findings: 3, links: 7, events: 3 });
+    expect(await storageAndQuota()).toEqual(before);
+  });
+
+  it('rejects conflicting payloads, cross-project submissionId reuse, unauthenticated/CSRF-invalid replays and archived projects with distinct 409 codes and zero writes', async () => {
+    const before = await storageAndQuota();
+    const submissionId = crypto.randomUUID();
+    const created = await createFinding({
+      submissionId,
+      evidenceIds: [fx.readyA1, fx.readyA2],
+    });
+    expect(created.status).toBe(201);
+    const findingId = created.body.id as string;
+    expect(await counts()).toEqual({ findings: 1, links: 2, events: 1 });
+
+    const conflictingVariations: Array<Record<string, unknown>> = [
+      { title: 'Changed title on retry' },
+      { description: 'Changed description on retry' },
+      { severity: 'Low' },
+      { steps: 'Changed steps on retry' },
+      { expectedResult: 'Changed expected result on retry' },
+      { actualResult: 'Changed actual result on retry' },
+      { originSessionId: fx.sessionA2 },
+      { evidenceIds: [fx.readyA1] },
+      { evidenceIds: [fx.readyA1, fx.readyAProjectWide] },
+    ];
+    for (const variation of conflictingVariations) {
+      const conflictRes = await createFinding({
+        submissionId,
+        evidenceIds: [fx.readyA1, fx.readyA2],
+        ...variation,
+      });
+      expect(conflictRes.status).toBe(409);
+      expect(conflictRes.body).toEqual({
+        code: 'FINDING_SUBMISSION_CONFLICT',
+        message:
+          'This finding submission ID was already used with different finding details or in another project.',
+      });
+      expect(JSON.stringify(conflictRes.body)).not.toContain(findingId);
+    }
+
+    // Cross-project reuse must never return projectA's finding or data.
+    const crossProjectConflict = await createFinding(
+      {
+        submissionId,
+        originSessionId: fx.sessionB1,
+        evidenceIds: [fx.readyB],
+      },
+      fx.projectB,
+    );
+    expect(crossProjectConflict.status).toBe(409);
+    expect(crossProjectConflict.body).toEqual({
+      code: 'FINDING_SUBMISSION_CONFLICT',
+      message:
+        'This finding submission ID was already used with different finding details or in another project.',
+    });
+    expect(JSON.stringify(crossProjectConflict.body)).not.toContain(findingId);
+    expect(JSON.stringify(crossProjectConflict.body)).not.toContain('Checkout QA');
+
+    // Nonexistent project route still returns 404 without leaking submissionId existence.
+    const missingProjectReplay = await createFinding({ submissionId }, crypto.randomUUID());
+    expect(missingProjectReplay.status).toBe(404);
+
+    // Authentication, Origin and CSRF are still enforced on every replay attempt.
+    const replayUrl = `/api/v1/projects/${fx.projectA}/findings`;
+    const replayPayload = {
+      submissionId,
+      originSessionId: fx.sessionA1,
+      ...VALID_FINDING,
+      evidenceIds: [fx.readyA1, fx.readyA2],
+    };
+    const cookie = cookieHeader(fx.jar);
+    const guardRejections = await Promise.all([
+      request(server()).post(replayUrl).send(replayPayload),
+      request(server()).post(replayUrl).set('Origin', APP_ORIGIN).set('Cookie', cookie).send(replayPayload),
+      request(server())
+        .post(replayUrl)
+        .set('Origin', 'https://evil.synthetic.invalid')
+        .set('Cookie', cookie)
+        .set('X-CSRF-Token', fx.csrfToken)
+        .send(replayPayload),
+    ]);
+    expect(guardRejections.map((r) => r.status)).toEqual([401, 403, 403]);
+    expect(await counts()).toEqual({ findings: 1, links: 2, events: 1 });
+
+    // Simultaneous conflicting requests on a fresh submissionId: exactly one 201 winner and one 409 FINDING_SUBMISSION_CONFLICT.
+    const racedSubmissionId = crypto.randomUUID();
+    const raced = await Promise.all([
+      createFinding({ submissionId: racedSubmissionId, title: 'Concurrent candidate alpha' }),
+      createFinding({ submissionId: racedSubmissionId, title: 'Concurrent candidate beta' }),
+    ]);
+    expect(raced.map((r) => r.status).sort()).toEqual([201, 409]);
+    const racedLoser = raced.find((r) => r.status === 409)!;
+    expect(racedLoser.body.code).toBe('FINDING_SUBMISSION_CONFLICT');
+    expect(await counts()).toEqual({ findings: 2, links: 3, events: 2 });
+
+    // Archived project returns code CONFLICT (distinct from FINDING_SUBMISSION_CONFLICT).
+    await pgClient.query(`UPDATE "projects" SET "status" = 'Archived' WHERE "id" = $1`, [fx.projectB]);
+    const archivedRes = await createFinding(
+      {
+        submissionId: crypto.randomUUID(),
+        originSessionId: fx.sessionB1,
+        evidenceIds: [fx.readyB],
+      },
+      fx.projectB,
+    );
+    expect(archivedRes.status).toBe(409);
+    expect(archivedRes.body).toEqual({
+      code: 'CONFLICT',
+      message: 'Request conflicts with current resource state.',
+    });
+    expect(await counts()).toEqual({ findings: 2, links: 3, events: 2 });
+    expect(await storageAndQuota()).toEqual(before);
+  });
+
+  it('preserves legacy pre-migration NULL submission rows while enforcing PostgreSQL uniqueness, paired SHA-256 checks and immutability on submission columns', async () => {
+    const legacyIdOne = crypto.randomUUID();
+    const legacyIdTwo = crypto.randomUUID();
+    for (const [legacyId, title] of [
+      [legacyIdOne, 'Legacy finding one'],
+      [legacyIdTwo, 'Legacy finding two'],
+    ] as const) {
+      await pgClient.query(
+        `INSERT INTO "findings" ("id", "project_id", "origin_session_id", "title", "description", "severity",
+           "steps", "expected_result", "actual_result", "created_by")
+         VALUES ($1, $2, $3, $4, 'Legacy desc', 'Medium', 'Legacy steps', 'Legacy exp', 'Legacy act', $5)`,
+        [legacyId, fx.projectA, fx.sessionA1, title, fx.ownerId],
+      );
+      await pgClient.query(
+        `INSERT INTO "finding_events" ("id", "finding_id", "actor_id", "event_type")
+         VALUES ($1, $2, $3, 'Created')`,
+        [crypto.randomUUID(), legacyId, fx.ownerId],
+      );
+    }
+
+    const legacyDetail = await read(`/api/v1/projects/${fx.projectA}/findings/${legacyIdOne}`);
+    expect(legacyDetail.status).toBe(200);
+    expect(legacyDetail.body.title).toBe('Legacy finding one');
+
+    const submissionId = crypto.randomUUID();
+    const created = await createFinding({ submissionId });
+    expect(created.status).toBe(201);
+
+    const listRes = await read(`/api/v1/projects/${fx.projectA}/findings`);
+    expect(listRes.status).toBe(200);
+    expect(listRes.body.items).toHaveLength(3);
+
+    // Direct PostgreSQL uniqueness on (created_by, submission_id).
+    await expectPgError(
+      pgClient.query(
+        `INSERT INTO "findings" ("id", "project_id", "origin_session_id", "submission_id", "submission_fingerprint",
+           "title", "description", "severity", "steps", "expected_result", "actual_result", "created_by")
+         VALUES ($1, $2, $3, $4, $5, 'Dup', 'D', 'Low', 'S', 'E', 'A', $6)`,
+        [crypto.randomUUID(), fx.projectA, fx.sessionA1, submissionId, 'a'.repeat(64), fx.ownerId],
+      ),
+      '23505',
+      'findings_created_by_submission_id_key',
+    );
+
+    // Paired check and SHA-256 hex check.
+    await expectPgError(
+      pgClient.query(
+        `INSERT INTO "findings" ("id", "project_id", "origin_session_id", "submission_id", "submission_fingerprint",
+           "title", "description", "severity", "steps", "expected_result", "actual_result", "created_by")
+         VALUES ($1, $2, $3, $4, NULL, 'Unpaired', 'D', 'Low', 'S', 'E', 'A', $5)`,
+        [crypto.randomUUID(), fx.projectA, fx.sessionA1, crypto.randomUUID(), fx.ownerId],
+      ),
+      '23514',
+      'findings_submission_metadata_paired_check',
+    );
+    await expectPgError(
+      pgClient.query(
+        `INSERT INTO "findings" ("id", "project_id", "origin_session_id", "submission_id", "submission_fingerprint",
+           "title", "description", "severity", "steps", "expected_result", "actual_result", "created_by")
+         VALUES ($1, $2, $3, $4, 'not-a-sha256', 'BadHash', 'D', 'Low', 'S', 'E', 'A', $5)`,
+        [crypto.randomUUID(), fx.projectA, fx.sessionA1, crypto.randomUUID(), fx.ownerId],
+      ),
+      '23514',
+      'findings_submission_fingerprint_sha256_check',
+    );
+
+    // Immutability trigger blocks updates to submission_id and submission_fingerprint.
+    await expectPgError(
+      pgClient.query(`UPDATE "findings" SET "submission_id" = $1 WHERE "id" = $2`, [
+        crypto.randomUUID(),
+        created.body.id,
+      ]),
+      '23514',
+    );
+    await expectPgError(
+      pgClient.query(`UPDATE "findings" SET "submission_fingerprint" = $1 WHERE "id" = $2`, [
+        'b'.repeat(64),
+        created.body.id,
+      ]),
+      '23514',
+    );
+    await expectPgError(
+      pgClient.query(
+        `UPDATE "findings" SET "submission_id" = $1, "submission_fingerprint" = $2 WHERE "id" = $3`,
+        [crypto.randomUUID(), 'c'.repeat(64), legacyIdOne],
+      ),
+      '23514',
+    );
   });
 });
