@@ -4,11 +4,11 @@
 
 | Field | Value |
 | --- | --- |
-| Last updated | 2026-12-16T12:07 CET (+01:00) |
-| Baseline | `ed2ff22` (merge of #56, `feat/p1-06-findings-evidence-links`) |
-| Inspection scope | `apps/api/src/**` modules, controllers, services, `config/env.validation.ts`; `apps/api/prisma/schema.prisma` and migration index/trigger names; `apps/web/src/lib/{api,browser-csrf}.ts`; `packages/api-client/package.json`; `infra/nginx/default.conf`; `scripts/reconcile-evidence.ts` imports |
-| Method | Morph `codebase_search` discovery, then direct source reads |
-| Evidence level | **Inspected source only.** No tests were run for this map. Hosted (VPS/R2) behavior is **unverified**. |
+| Last updated | 2026-12-18T15:46 CET (+01:00) |
+| Baseline | `4e23272` (`fix/p1-06-finding-creation-retries` atop `f007dec`) |
+| Inspection scope | `apps/api/src/**` modules, controllers, services, `common/http-exception.filter.ts`, `config/env.validation.ts`; `apps/api/prisma/schema.prisma` and migration index/trigger names through `20261218000000_finding_submission_idempotency`; `apps/web/src/components/{create-finding-form,evidence-picker}.tsx`; `apps/web/src/lib/{api,browser-csrf}.ts`; `packages/api-client/src/**`; `infra/nginx/default.conf`; `scripts/reconcile-evidence.ts` imports |
+| Method | Morph `codebase_search` discovery, direct source reads, and local automated verification |
+| Evidence level | **Inspected source + executed local tests** (Vitest, Cucumber.js, disposable PostgreSQL 19, fake storage, Nginx/Playwright; see audit `20261218T144625Z-4e23272`). Hosted (VPS/R2/live SMS) behavior is **unverified**. |
 
 Related ADRs: [001 Next/Nest/Postgres/VPS](./adr/001-next-nest-postgres-vps.md), [004 Private R2 evidence storage](./adr/004-private-r2-evidence-storage.md), [015 Phase 1 delivery profile](./adr/015-phase1-delivery-profile.md).
 
@@ -73,11 +73,11 @@ There's no queue or message broker. All work runs in the request or inside the A
 
 - `EvidenceService.onModuleInit` runs startup cleanup of staged uploads when `runStartupCleanup` is on (default true). Upload leases are renewed by a `setInterval` heartbeat that runs while an upload is active (`EVIDENCE_LEASE_*`). See [evidence.service.ts](../../apps/api/src/evidence/evidence.service.ts).
 - An operator runs reconciliation out of process with [reconcile-evidence.ts](../../scripts/reconcile-evidence.ts). It loads the **compiled** `PrismaService` and `EvidenceService` from `dist` and calls `EvidenceService.reconcileUnresolvedOperations`. Procedure: [runbook.md](./runbook.md) "Operator Upload Reconciliation".
-- Concurrency control uses PostgreSQL row locks. Login locks `owners WHERE singleton_key = true FOR UPDATE`. Upload reservation locks the owner row `FOR UPDATE` before quota and active-upload counts.
+- Concurrency control uses PostgreSQL row and advisory locks. Login locks `owners WHERE singleton_key = true FOR UPDATE`. Upload reservation locks the owner row `FOR UPDATE` before quota and active-upload counts. `FindingsService.createFinding` acquires transaction-scoped `pg_advisory_xact_lock(hashtextextended(ownerId:submissionId, 0))` to serialize concurrent finding-creation replays per `(created_by, submission_id)` without blocking unrelated owner uploads, locks the active project, origin session, and sorted Ready evidence `FOR SHARE`, and loads the returned `FindingDetailDto` inside the same transaction via `tx.finding.findFirst` so a detail-read failure rolls back the entire creation.
 
 ## 5. Shared tables and constraints
 
-Migrations: `20261118000000_baseline`, `20261121000000_owner_and_auth_sessions`, `20261123000000_engagement_context`, `20261129000000_evidence_and_upload_operations`, `20261215000000_findings_and_evidence_links`. If you add one, update the migration and table lists in the tests named in the repository memory and checked by CI.
+Migrations: `20261118000000_baseline`, `20261121000000_owner_and_auth_sessions`, `20261123000000_engagement_context`, `20261129000000_evidence_and_upload_operations`, `20261215000000_findings_and_evidence_links`, `20261218000000_finding_submission_idempotency`. If you add one, update the migration and table lists in the tests named in the repository memory and checked by CI.
 
 | Table | Written by | Also read by | Key FKs / constraints |
 | --- | --- | --- | --- |
@@ -88,7 +88,7 @@ Migrations: `20261118000000_baseline`, `20261121000000_owner_and_auth_sessions`,
 | `test_sessions` | sessions | evidence, findings | unique `(project_id, id)` |
 | `evidence` | evidence | findings (raw SQL) | composite FK `(project_id, session_id)` → session; unique `(project_id, id)`; partial unique `storage_key` |
 | `evidence_upload_operations` / `_attempts` | evidence | reconcile script | immutability trigger; unique `evidence_id`, `storage_key`; attempts unique `(operation_id, generation)` |
-| `findings` | findings | — | composite FK `(project_id, origin_session_id)`; origin-immutability trigger |
+| `findings` | findings | — | composite FK `(project_id, origin_session_id)`; unique `(project_id, id)`; unique `(created_by, submission_id)`; paired SHA-256 `submission_fingerprint` check; origin + submission immutability trigger |
 | `finding_events` | findings | — | append-only trigger; one `created` event per finding |
 | `evidence_links` | findings (raw SQL `INSERT`) | findings | composite FKs `(project_id, evidence_id)` and `(project_id, finding_id)`; unique `(finding_id, evidence_id)`; **insert trigger requires the evidence to be Ready**; immutable trigger |
 
@@ -110,7 +110,7 @@ Web: `INTERNAL_API_BASE_URL`. It's required in production and must be a bare htt
 
 - **OpenAPI → client:** [openapi.json](../../apps/api/openapi.json) feeds `openapi-typescript`, which generates `packages/api-client/src/generated/openapi.ts`, used through `openapi-fetch`. `pnpm --filter @qa-evidence-hub/api-client check` fails when the generated client drifts from the spec.
 - **Web SSR:** [api.ts](../../apps/web/src/lib/api.ts) calls `INTERNAL_API_BASE_URL` with typed `client.GET('/api/v1/...')`. It forwards only `qaeh_session` as the `cookie` header. These are safe reads over internal HTTP.
-- **Browser mutations** go same-origin through nginx. [browser-csrf.ts](../../apps/web/src/lib/browser-csrf.ts) fetches `/api/v1/auth/csrf` (`credentials: 'same-origin'`), then sends the result as `x-csrf-token`.
+- **Browser mutations** go same-origin through nginx. [browser-csrf.ts](../../apps/web/src/lib/browser-csrf.ts) fetches `/api/v1/auth/csrf` (`credentials: 'same-origin'`), then sends the result as `x-csrf-token`. Finding creation (`POST /api/v1/projects/:projectId/findings`) requires client-generated `CreateFindingDto.submissionId` (UUID, distinct from server-generated `finding.id`). `CreateFindingForm` ([create-finding-form.tsx](../../apps/web/src/components/create-finding-form.tsx)) retains `submissionId` and the submitted field/screenshot snapshot in React memory across network failures, `5xx` responses, and unreadable `201` bodies (locking inputs against silent edits while unconfirmed; reloading clears unsaved drafts because browser storage and logs are never used), while `HttpExceptionFilter` ([http-exception.filter.ts](../../apps/api/src/common/http-exception.filter.ts)) preserves `FindingSubmissionConflictException` as `409 { code: 'FINDING_SUBMISSION_CONFLICT', ... }` distinct from archived-project `409 { code: 'CONFLICT', ... }`.
 - **Storage port** ([evidence-storage.port.ts](../../apps/api/src/evidence/evidence-storage.port.ts)): `putOnce(storageKey, stream, mimeType, checksum, {byteSize, signal}) → StoredFile`, `locate(storageKey)`, `read(providerFileId)`, `delete(providerFileId)`. Storage keys look like `evidence/<operationId>`. R2 error mapping is described in ADR 004 and the adapter spec.
 - **Shared DTOs across modules:** `EmptyQueryDto` (from `health`) is used by auth, clients, projects, sessions, evidence and findings. `ProjectIdParamDto` (from `sessions`) is used by evidence and findings. `ClientIdParamDto` (from `clients`) is used by projects.
 

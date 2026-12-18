@@ -1,10 +1,26 @@
-import { ConflictException, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import {
+  type ArgumentsHost,
+  ConflictException,
+  InternalServerErrorException,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { describe, expect, it, vi } from 'vitest';
 import type { AuthenticatedActor } from '../auth/auth.decorators';
-import { RequestValidationException } from '../common/http-exception.filter';
+import {
+  FINDING_SUBMISSION_CONFLICT_CODE,
+  FindingSubmissionConflictException,
+  HttpExceptionFilter,
+  RequestValidationException,
+} from '../common/http-exception.filter';
 import type { PrismaService } from '../prisma/prisma.service';
 import { FindingsController } from './findings.controller';
-import { encodeFindingCursor, FindingsService, normalizeEvidenceSelection } from './findings.service';
+import {
+  computeFindingSubmissionFingerprint,
+  encodeFindingCursor,
+  FindingsService,
+  normalizeEvidenceSelection,
+} from './findings.service';
 
 const ACTOR: AuthenticatedActor = {
   ownerId: '11111111-2222-4333-8444-555555555555',
@@ -15,11 +31,13 @@ const ACTOR: AuthenticatedActor = {
 const PROJECT_ID = '22222222-3333-4444-8555-666666666666';
 const SESSION_ID = '33333333-4444-4555-8666-777777777777';
 const FINDING_ID = '44444444-5555-4666-8777-888888888888';
+const SUBMISSION_ID = '77777777-8888-4999-8aaa-bbbbbbbbbbbb';
 const EVIDENCE_A = '55555555-6666-4777-8888-999999999999';
 const EVIDENCE_B = '66666666-7777-4888-8999-aaaaaaaaaaaa';
 const NOW = new Date('2026-12-15T10:00:00.123Z');
 
 const VALID_INPUT = {
+  submissionId: SUBMISSION_ID.toUpperCase(),
   originSessionId: SESSION_ID,
   title: '  Payment fails  ',
   description: 'Error shown',
@@ -91,12 +109,17 @@ function findingRow(overrides: Record<string, unknown> = {}) {
 }
 
 function buildService() {
-  const tx = { $queryRaw: vi.fn(), $executeRaw: vi.fn().mockResolvedValue(1) };
+  const finding = { findFirst: vi.fn().mockResolvedValue(findingRow()) };
+  const tx = {
+    $queryRaw: vi.fn(),
+    $executeRaw: vi.fn().mockResolvedValue(1),
+    finding,
+  };
   const client = {
-    $transaction: vi.fn(async (work: (t: typeof tx) => Promise<void>) => work(tx)),
+    $transaction: vi.fn(async (work: (t: typeof tx) => Promise<unknown>) => work(tx)),
     $queryRaw: vi.fn(),
     project: { findUnique: vi.fn() },
-    finding: { findFirst: vi.fn().mockResolvedValue(findingRow()) },
+    finding,
   };
   const service = new FindingsService({ client } as unknown as PrismaService);
   return { service, tx, client };
@@ -116,6 +139,9 @@ describe('FindingsService', () => {
       UnauthorizedException,
     );
     const cases: Array<[Record<string, unknown>, string, string]> = [
+      [{ submissionId: undefined }, 'submissionId', 'isUuid'],
+      [{ submissionId: 'not-a-uuid' }, 'submissionId', 'isUuid'],
+      [{ submissionId: '00000000-0000-0000-0000-000000000000' }, 'submissionId', 'isUuid'],
       [{ originSessionId: undefined }, 'originSessionId', 'isUuid'],
       [{ title: '   ' }, 'title', 'minLength'],
       [{ description: 'd'.repeat(20_001) }, 'description', 'maxLength'],
@@ -165,7 +191,10 @@ describe('FindingsService', () => {
     tx.$queryRaw.mockResolvedValueOnce([{ status: 'Archived' }]);
     await expect(service.createFinding(ACTOR, PROJECT_ID, VALID_INPUT)).rejects.toBeInstanceOf(ConflictException);
 
-    tx.$queryRaw.mockResolvedValueOnce([{ status: 'Active' }]).mockResolvedValueOnce([]);
+    tx.$queryRaw
+      .mockResolvedValueOnce([{ status: 'Active' }])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
     expectFieldError(
       await service.createFinding(ACTOR, PROJECT_ID, VALID_INPUT).catch((e: unknown) => e),
       'originSessionId',
@@ -174,6 +203,7 @@ describe('FindingsService', () => {
 
     tx.$queryRaw
       .mockResolvedValueOnce([{ status: 'Active' }])
+      .mockResolvedValueOnce([])
       .mockResolvedValueOnce([{ environment: null, device: null, os: null, browser: null, buildVersion: null }])
       .mockResolvedValueOnce([]);
     expectFieldError(
@@ -181,23 +211,25 @@ describe('FindingsService', () => {
       'evidenceIds',
       'readySameProjectEvidence',
     );
-    expect(tx.$executeRaw).not.toHaveBeenCalled();
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(4);
   });
 
-  it('inserts the finding, links and one creation event, then returns the saved detail with derived fields', async () => {
-    const { service, tx, client } = buildService();
+  it('inserts the finding, links and one creation event, then returns the saved detail inside the transaction', async () => {
+    const { service, tx } = buildService();
     tx.$queryRaw
       .mockResolvedValueOnce([{ status: 'Active' }])
+      .mockResolvedValueOnce([])
       .mockResolvedValueOnce([{ environment: 'staging', device: null, os: null, browser: 'Firefox', buildVersion: null }])
       .mockResolvedValueOnce([{ id: EVIDENCE_A }]);
 
     const detail = await service.createFinding(ACTOR, PROJECT_ID.toUpperCase(), VALID_INPUT);
-    expect(tx.$executeRaw).toHaveBeenCalledTimes(3);
-    const findingInsertValues = tx.$executeRaw.mock.calls[0]!.slice(1);
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(4);
+    const findingInsertValues = tx.$executeRaw.mock.calls[1]!.slice(1);
     expect(findingInsertValues).toContain('Payment fails');
+    expect(findingInsertValues).toContain(SUBMISSION_ID);
     expect(findingInsertValues).toContain('staging');
     expect(findingInsertValues).toContain(ACTOR.ownerId);
-    expect(client.finding.findFirst).toHaveBeenCalledWith(
+    expect(tx.finding.findFirst).toHaveBeenCalledWith(
       expect.objectContaining({ where: { id: expect.any(String), projectId: PROJECT_ID } }),
     );
     expect(detail).toMatchObject({
@@ -214,10 +246,150 @@ describe('FindingsService', () => {
     expect(detail.evidenceLinks[1]!.evidence).toMatchObject({ title: null, contentPath: null, sessionPurpose: null });
   });
 
+  it('resolves identical submissionId replays without writes, rejects changed or cross-project replays with 409 FINDING_SUBMISSION_CONFLICT, and fails if the in-transaction detail read is missing', async () => {
+    const expectedFingerprint = computeFindingSubmissionFingerprint({
+      projectId: PROJECT_ID,
+      originSessionId: SESSION_ID,
+      title: 'Payment fails',
+      description: 'Error shown',
+      severity: 'High',
+      steps: 'Submit payment',
+      expectedResult: 'Order confirmed',
+      actualResult: 'Error',
+      sortedEvidenceIds: [EVIDENCE_A, EVIDENCE_B],
+    });
+    expect(expectedFingerprint).toMatch(/^[0-9a-f]{64}$/);
+    expect(
+      computeFindingSubmissionFingerprint({
+        projectId: PROJECT_ID,
+        originSessionId: SESSION_ID,
+        title: 'a|b',
+        description: 'c',
+        severity: 'High',
+        steps: 'Submit payment',
+        expectedResult: 'Order confirmed',
+        actualResult: 'Error',
+        sortedEvidenceIds: [EVIDENCE_A],
+      }),
+    ).not.toBe(
+      computeFindingSubmissionFingerprint({
+        projectId: PROJECT_ID,
+        originSessionId: SESSION_ID,
+        title: 'a',
+        description: 'b|c',
+        severity: 'High',
+        steps: 'Submit payment',
+        expectedResult: 'Order confirmed',
+        actualResult: 'Error',
+        sortedEvidenceIds: [EVIDENCE_A],
+      }),
+    );
+
+    const { service, tx } = buildService();
+    tx.$queryRaw
+      .mockResolvedValueOnce([{ status: 'Active' }])
+      .mockResolvedValueOnce([
+        {
+          id: FINDING_ID.toUpperCase(),
+          projectId: PROJECT_ID.toUpperCase(),
+          submissionFingerprint: expectedFingerprint,
+        },
+      ]);
+
+    const replayed = await service.createFinding(ACTOR, PROJECT_ID, {
+      ...VALID_INPUT,
+      evidenceIds: [EVIDENCE_B, EVIDENCE_A],
+    });
+    expect(replayed.id).toBe(FINDING_ID);
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
+
+    tx.$queryRaw
+      .mockResolvedValueOnce([{ status: 'Active' }])
+      .mockResolvedValueOnce([
+        {
+          id: FINDING_ID,
+          projectId: PROJECT_ID,
+          submissionFingerprint: expectedFingerprint,
+        },
+      ]);
+    await expect(
+      service.createFinding(ACTOR, PROJECT_ID, { ...VALID_INPUT, title: 'Changed title' }),
+    ).rejects.toBeInstanceOf(FindingSubmissionConflictException);
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(2);
+
+    tx.$queryRaw
+      .mockResolvedValueOnce([{ status: 'Active' }])
+      .mockResolvedValueOnce([
+        {
+          id: FINDING_ID,
+          projectId: '88888888-9999-4aaa-8bbb-cccccccccccc',
+          submissionFingerprint: expectedFingerprint,
+        },
+      ]);
+    await expect(
+      service.createFinding(ACTOR, PROJECT_ID, {
+        ...VALID_INPUT,
+        evidenceIds: [EVIDENCE_A, EVIDENCE_B],
+      }),
+    ).rejects.toBeInstanceOf(FindingSubmissionConflictException);
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(3);
+
+    const missingDetail = buildService();
+    missingDetail.tx.finding.findFirst.mockResolvedValueOnce(null);
+    missingDetail.tx.$queryRaw
+      .mockResolvedValueOnce([{ status: 'Active' }])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ environment: null, device: null, os: null, browser: null, buildVersion: null }])
+      .mockResolvedValueOnce([{ id: EVIDENCE_A }]);
+    await expect(
+      missingDetail.service.createFinding(ACTOR, PROJECT_ID, VALID_INPUT),
+    ).rejects.toBeInstanceOf(InternalServerErrorException);
+
+    const filter = new HttpExceptionFilter();
+    const invokeFilter = (err: unknown) => {
+      const headers = new Map<string, string>();
+      let statusCode = 0;
+      let payload: unknown = null;
+      const res = {
+        headersSent: false,
+        getHeader: (k: string) => headers.get(k.toLowerCase()),
+        setHeader: (k: string, v: string) => headers.set(k.toLowerCase(), v),
+        status: (s: number) => {
+          statusCode = s;
+          return {
+            json: (b: unknown) => {
+              payload = b;
+            },
+          };
+        },
+      };
+      const host = {
+        switchToHttp: () => ({ getResponse: () => res }),
+      } as unknown as ArgumentsHost;
+      filter.catch(err, host);
+      return { statusCode, payload, headers };
+    };
+
+    const subConflict = invokeFilter(new FindingSubmissionConflictException());
+    expect(subConflict.statusCode).toBe(409);
+    expect(subConflict.payload).toEqual({
+      code: FINDING_SUBMISSION_CONFLICT_CODE,
+      message:
+        'This finding submission ID was already used with different finding details or in another project.',
+    });
+    const archivedConflict = invokeFilter(new ConflictException());
+    expect(archivedConflict.statusCode).toBe(409);
+    expect(archivedConflict.payload).toEqual({
+      code: 'CONFLICT',
+      message: 'Request conflicts with current resource state.',
+    });
+  });
+
   it('maps link-constraint races to a stable evidence field error and rethrows other failures', async () => {
     const prime = (tx: ReturnType<typeof buildService>['tx']) =>
       tx.$queryRaw
         .mockResolvedValueOnce([{ status: 'Active' }])
+        .mockResolvedValueOnce([])
         .mockResolvedValueOnce([{ environment: null, device: null, os: null, browser: null, buildVersion: null }])
         .mockResolvedValueOnce([{ id: EVIDENCE_A }]);
 
@@ -228,7 +400,10 @@ describe('FindingsService', () => {
     ]) {
       const { service, tx } = buildService();
       prime(tx);
-      tx.$executeRaw.mockResolvedValueOnce(1).mockRejectedValueOnce(error);
+      tx.$executeRaw
+        .mockResolvedValueOnce(1)
+        .mockResolvedValueOnce(1)
+        .mockRejectedValueOnce(error);
       expectFieldError(
         await service.createFinding(ACTOR, PROJECT_ID, VALID_INPUT).catch((e: unknown) => e),
         'evidenceIds',
@@ -239,7 +414,10 @@ describe('FindingsService', () => {
     const { service, tx } = buildService();
     prime(tx);
     const unexpected = Object.assign(new Error('boom'), { code: '40001' });
-    tx.$executeRaw.mockResolvedValueOnce(1).mockRejectedValueOnce(unexpected);
+    tx.$executeRaw
+      .mockResolvedValueOnce(1)
+      .mockResolvedValueOnce(1)
+      .mockRejectedValueOnce(unexpected);
     await expect(service.createFinding(ACTOR, PROJECT_ID, VALID_INPUT)).rejects.toBe(unexpected);
   });
 

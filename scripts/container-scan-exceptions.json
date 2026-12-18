@@ -423,6 +423,45 @@
       "expiresOn": "2027-01-02",
       "docRef": ".github/docs/runbook.md#4-dependency-and-container-vulnerability-policy",
       "rationale": "Official nginx:1.31-alpine-slim (Alpine 3.24.4, latest 2026-11-23 Docker Hub build) has not yet rebuilt against OpenSSL 3.5.10-r0 (CVE-2026-107494, CVE-2026-124709). Phase 1 runs on synthetic data only with no live VPS deployment; remove once upstream nginx:1.31-alpine-slim ships >=3.5.10-r0."
+    },
+    {
+      "imageRole": "nginx",
+      "kind": "vulnerability",
+      "target": "/scan/nginx.tar (alpine 3.24.4)",
+      "pkgName": "busybox",
+      "installedVersion": "1.37.0-r31",
+      "vulnerabilityIds": ["CVE-2026-124747", "CVE-2026-38754"],
+      "reviewedAt": "2026-12-18",
+      "reviewedBy": "KontentWave",
+      "expiresOn": "2027-01-17",
+      "docRef": ".github/docs/runbook.md#4-dependency-and-container-vulnerability-policy",
+      "rationale": "Official nginx:1.31-alpine-slim (Alpine 3.24.4, including the 2026-12-09 upstream Docker Hub rebuild sha256:16e1ee26...) still ships busybox 1.37.0-r31 and has not yet rebuilt against >=1.37.0-r35 (CVE-2026-124747 wget FTP resume overflow; CVE-2026-38754 ash ifsbreakup DoS). Nginx runs static reverse-proxy config without FTP wget downloads or untrusted shell input on synthetic data only; remove once upstream nginx:1.31-alpine-slim ships busybox >=1.37.0-r35."
+    },
+    {
+      "imageRole": "nginx",
+      "kind": "vulnerability",
+      "target": "/scan/nginx.tar (alpine 3.24.4)",
+      "pkgName": "busybox-binsh",
+      "installedVersion": "1.37.0-r31",
+      "vulnerabilityIds": ["CVE-2026-124747", "CVE-2026-38754"],
+      "reviewedAt": "2026-12-18",
+      "reviewedBy": "KontentWave",
+      "expiresOn": "2027-01-17",
+      "docRef": ".github/docs/runbook.md#4-dependency-and-container-vulnerability-policy",
+      "rationale": "Official nginx:1.31-alpine-slim (Alpine 3.24.4, including the 2026-12-09 upstream Docker Hub rebuild sha256:16e1ee26...) still ships busybox-binsh 1.37.0-r31 and has not yet rebuilt against >=1.37.0-r35 (CVE-2026-124747 wget FTP resume overflow; CVE-2026-38754 ash ifsbreakup DoS). Nginx runs static reverse-proxy config without FTP wget downloads or untrusted shell input on synthetic data only; remove once upstream nginx:1.31-alpine-slim ships busybox-binsh >=1.37.0-r35."
+    },
+    {
+      "imageRole": "nginx",
+      "kind": "vulnerability",
+      "target": "/scan/nginx.tar (alpine 3.24.4)",
+      "pkgName": "ssl_client",
+      "installedVersion": "1.37.0-r31",
+      "vulnerabilityIds": ["CVE-2026-124747", "CVE-2026-38754"],
+      "reviewedAt": "2026-12-18",
+      "reviewedBy": "KontentWave",
+      "expiresOn": "2027-01-17",
+      "docRef": ".github/docs/runbook.md#4-dependency-and-container-vulnerability-policy",
+      "rationale": "Official nginx:1.31-alpine-slim (Alpine 3.24.4, including the 2026-12-09 upstream Docker Hub rebuild sha256:16e1ee26...) still ships ssl_client 1.37.0-r31 and has not yet rebuilt against >=1.37.0-r35 (CVE-2026-124747 wget FTP resume overflow; CVE-2026-38754 ash ifsbreakup DoS). Nginx runs static reverse-proxy config without FTP wget downloads or untrusted shell input on synthetic data only; remove once upstream nginx:1.31-alpine-slim ships ssl_client >=1.37.0-r35."
     }
   ]
 }

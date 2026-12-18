@@ -16,6 +16,7 @@ export interface EvidencePickerProps {
   readonly sessionLabelsById: Readonly<Record<string, string>>;
   readonly ownerTimezone: string;
   readonly invalid?: boolean;
+  readonly disabled?: boolean;
   readonly describedBy?: string;
   readonly fetchImpl?: typeof globalThis.fetch;
 }
@@ -40,6 +41,7 @@ export function EvidencePicker({
   sessionLabelsById,
   ownerTimezone,
   invalid,
+  disabled = false,
   describedBy,
   fetchImpl,
 }: EvidencePickerProps) {
@@ -53,7 +55,7 @@ export function EvidencePicker({
   );
 
   const loadOlder = async (): Promise<void> => {
-    if (!nextCursor || loading) {
+    if (!nextCursor || loading || disabled) {
       return;
     }
     setLoading(true);
@@ -95,6 +97,7 @@ export function EvidencePicker({
       aria-describedby={describedBy}
       aria-invalid={invalid ? 'true' : undefined}
       className="evidence-picker"
+      disabled={disabled}
       id={fieldsetId}
       tabIndex={-1}
     >
@@ -121,9 +124,14 @@ export function EvidencePicker({
               <li className="evidence-choice" key={item.id}>
                 <input
                   checked={selectedIds.has(item.id)}
+                  disabled={disabled}
                   id={inputId}
                   name="evidenceIds"
-                  onChange={(e) => onToggle(item.id, e.target.checked)}
+                  onChange={(e) => {
+                    if (!disabled) {
+                      onToggle(item.id, e.target.checked);
+                    }
+                  }}
                   type="checkbox"
                   value={item.id}
                 />
@@ -154,7 +162,7 @@ export function EvidencePicker({
       {nextCursor ? (
         <button
           className="btn-secondary"
-          disabled={loading}
+          disabled={loading || disabled}
           onClick={() => void loadOlder()}
           type="button"
         >

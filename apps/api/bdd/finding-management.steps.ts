@@ -20,6 +20,7 @@ import {
 } from './evidence-upload.steps';
 
 interface FindingDraft {
+  submissionId?: string;
   originSessionId?: string;
   title: string;
   description: string;
@@ -159,9 +160,10 @@ async function createProjectWithSession(
 
 async function postFinding(world: FindingBddWorld, projectId: string, draft: FindingDraft): Promise<Response> {
   const runtime = runtimeOrFail();
-  return authed(world, request(runtime.app.getHttpServer()).post(`/api/v1/projects/${projectId}/findings`)).send(
-    draft,
-  );
+  return authed(world, request(runtime.app.getHttpServer()).post(`/api/v1/projects/${projectId}/findings`)).send({
+    submissionId: draft.submissionId ?? crypto.randomUUID(),
+    ...draft,
+  });
 }
 
 async function fetchWebPage(
@@ -613,6 +615,7 @@ When('I request the finding page directly', async function (this: FindingBddWorl
     .set('Cookie', serializeCookieJar(owner.jar))
     .set('X-CSRF-Token', owner.csrfToken)
     .send({
+      submissionId: crypto.randomUUID(),
       originSessionId: seeded.sessionId,
       ...COMPLETE_FINDING_VALUES,
       title: marker,
@@ -661,7 +664,12 @@ When(
       'CSRF support',
       fixtures.validPng,
     );
-    const body = { originSessionId: seeded.sessionId, ...COMPLETE_FINDING_VALUES, evidenceIds: [evidenceId] };
+    const body = {
+      submissionId: crypto.randomUUID(),
+      originSessionId: seeded.sessionId,
+      ...COMPLETE_FINDING_VALUES,
+      evidenceIds: [evidenceId],
+    };
     const url = `/api/v1/projects/${seeded.projectId}/findings`;
     const server = runtime.app.getHttpServer();
     const cookie = serializeCookieJar(this.cookies);
