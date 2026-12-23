@@ -4,7 +4,7 @@ All notable changes to QA Evidence Hub are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-1.0 versions (`0.x.y`) reflect active Phase 1 development on synthetic data only; real client data remains unauthorized until `F03`–`F04` and the section 8 production audit verdict pass in `P1-13`.
 
-## [0.6.2] - 2026-12-23
+## [0.6.3] - 2026-12-23
 
 ### Fixed (`P1-06` `AC03` Frontend Follow-Up — Prevent Duplicate Findings After HTTP 408/429 and During Navigation)
 
@@ -15,11 +15,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Red-first web coverage in `apps/web/src/app/findings.spec.tsx` (`16/16` in file, `37/37` web total): separate HTTP `408` and `429` three-request replay tests (`A, A, A`, identical payload & screenshot IDs, locked controls, focused alerts, manual retry, zero storage/console writes), unexpected fallback (`422`) and `403` CSRF-refresh retry retention, synchronous post-`201` navigation guard (including pending/throwing navigation, repeated clicks/Enter/direct submits, keyboard-accessible saved-finding link, and fresh-form identical submission), plus independent `400` validation and `409` conflict-recovery tests.
 - Nginx Playwright E2E coverage in `e2e/finding-management.spec.ts` (`9/9` Playwright specs): preserved the original lost-response test, added separate `408` and `429` three-request replay tests asserting identical `submissionId`/payload across all three requests and `1` finding / `1` `Created` event / `1` link per selected screenshot, and added a deterministic two-barrier delayed detail-page `GET` navigation-guard test with zero timing-dependent sleeps.
-- Audit run [20261223T142804Z-17f3701](./audit/20261223T142804Z-17f3701/README.md); reconciled stale PR `#59` (`c9ca221`, merged `2026-12-18`) status in `.github/docs/project_sheet.md` while keeping the new PR separate, and updated `.github/docs/plugin_integration_map.md`.
+- Audit run [20261223T142804Z-17f3701](./audit/20261223T142804Z-17f3701/README.md); reconciled stale PR `#59` (`c9ca221`, merged `2026-12-18`) status in `.github/docs/project_sheet.md` while keeping PR `#67` separate, and updated `.github/docs/plugin_integration_map.md`.
 
 ### Security
 
-- Kept existing API, database, migrations, storage, and dependency versions unchanged per slice scope. Recorded newly surfaced external dev-only dependency advisory `GHSA-f763-mv98-7rv9` (`mysql2@3.24.4` via `prisma@7.10.1`, patched `>=3.25.0`; unreachable in PostgreSQL-only runtime and pruned from production `runner` images) as open finding `P106-RV-04` pending owner decision in a separate dependency-maintenance change; fresh no-cache 4-image container scans (`api`, `web`, `nginx`, `postgres`), secrets, static SAST/IaC, licenses, and blocking fixtures all passed.
+- Kept existing API, database, migrations, storage, and dependency versions unchanged in the `P1-06` code commit (`17f3701`). The external dev-only `mysql2@3.24.4` advisory (`GHSA-f763-mv98-7rv9`, recorded as `P106-RV-04` at `17f3701`) was resolved on `main` in consolidated maintenance PR `#68` (`0.6.2`, `992f16c`) before updating and merging PR `#67`.
+
+## [0.6.2] - 2026-12-23
+
+### Changed (Weekly Dependency/Image Bumps)
+
+- Applied consolidated weekly dependency and Compose image updates superseding Dependabot PRs `#60`–`#66`: `nginx:1.31-alpine-slim@sha256:16e1ee2677b0d3bd86f318c5d92e53e77fd84ee60a51313f712b805367059865` (`nginx/1.31.11`, `compose-images`), `@nestjs/{common,core,platform-express,testing}` `12.6.3` -> `12.7.2` (`nestjs`), `next` `16.5.1` -> `16.5.3` and `@types/react` `19.3.3` -> `19.3.4` (`next-and-react`), `@aws-sdk/client-s3` `3.1189.0` -> `3.1193.0` (`evidence-and-storage`), `@playwright/test` `1.66.0` -> `1.66.1` and `jsdom` `31.2.0` -> `31.3.0` (`vitest-and-testing`), `eslint` `10.16.0` -> `10.17.0` and `typescript-eslint` `8.75.0` -> `8.76.0` (`lint-and-types`), and `@swc/core` `1.16.30` -> `1.16.31`. No schema, migration, workflow, or OpenAPI change.
+
+### Security
+
+- Added `pnpm-workspace.yaml` `overrides.mysql2: 3.27.0` (`>=3.25.0`) and refreshed `pnpm-lock.yaml`, remediating HIGH advisory `GHSA-f763-mv98-7rv9` (dev-only transitive dependency of `prisma@7.10.1`) with `0` active npm dependency exceptions.
+- Removed the obsolete `nginx` OpenSSL `3.5.9-r1` container scan exceptions (`libcrypto3` and `libssl3` for `CVE-2026-107494` and `CVE-2026-124709`) from `scripts/container-scan-exceptions.json` and `.github/docs/runbook.md` §4 after adopting `nginx/1.31.11` (`sha256:16e1ee26...`).
 
 ## [0.6.1] - 2026-12-18
 
