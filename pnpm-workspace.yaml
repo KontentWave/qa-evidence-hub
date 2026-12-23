@@ -5,6 +5,7 @@ packages:
 overrides:
   cross-spawn: 7.1.2
   effect: 3.22.5
+  mysql2: 3.27.0
 
 allowBuilds:
   '@nestjs/core': false
