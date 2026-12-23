@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
-import { type APIRequestContext, expect, test } from '@playwright/test';
+import { type APIRequestContext, expect, type Page, test } from '@playwright/test';
 
 const ownerLogin = process.env.E2E_OWNER_LOGIN ?? 'owner@synthetic.invalid';
 const ownerPassword = process.env.E2E_OWNER_PASSWORD ?? 'SyntheticOwnerPass!2026#Valid';
@@ -39,6 +39,69 @@ async function csrfHeaders(api: APIRequestContext, origin: string): Promise<Reco
   const res = await api.get('/api/v1/auth/csrf');
   expect(res.status()).toBe(200);
   return { Origin: origin, 'X-CSRF-Token': ((await res.json()) as { csrfToken: string }).csrfToken };
+}
+
+async function seedFindingRetryFixture(
+  page: Page,
+  origin: string,
+  label: string,
+): Promise<{ clientId: string; projectId: string; sessionId: string; shotIds: string[] }> {
+  await page.goto('/login');
+  await page.getByLabel('Login identifier', { exact: true }).fill(ownerLogin);
+  await page.getByLabel('Password', { exact: true }).fill(ownerPassword);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.waitForURL((u) => u.pathname === '/');
+
+  const headers = await csrfHeaders(page.request, origin);
+  const clientRes = await page.request.post('/api/v1/clients', {
+    headers,
+    data: { name: `${label} E2E Client` },
+  });
+  expect(clientRes.status()).toBe(201);
+  const clientId = ((await clientRes.json()) as { id: string }).id;
+
+  const projectRes = await page.request.post(`/api/v1/clients/${clientId}/projects`, {
+    headers,
+    data: { name: `${label} Checkout QA` },
+  });
+  expect(projectRes.status()).toBe(201);
+  const projectId = ((await projectRes.json()) as { id: string }).id;
+
+  const sessionRes = await page.request.post(`/api/v1/projects/${projectId}/sessions`, {
+    headers,
+    data: {
+      purpose: `${label} Regression Session`,
+      startedAt: '2026-12-23T10:00:00Z',
+      environment: 'staging',
+      browser: `Chromium ${label} E2E`,
+    },
+  });
+  expect(sessionRes.status()).toBe(201);
+  const sessionId = ((await sessionRes.json()) as { id: string }).id;
+
+  const shotIds: string[] = [];
+  for (const [title, rgb] of [
+    [`${label} screenshot alpha`, [210, 50, 50]],
+    [`${label} screenshot beta`, [40, 150, 90]],
+  ] as const) {
+    const uploadRes = await page.request.post('/api/v1/evidence', {
+      headers,
+      multipart: {
+        projectId,
+        sessionId,
+        title,
+        file: {
+          name: 'retry-shot.png',
+          mimeType: 'image/png',
+          buffer: syntheticPng(24, 24, [rgb[0], rgb[1], rgb[2]]),
+        },
+      },
+    });
+    expect(uploadRes.status()).toBe(201);
+    shotIds.push(((await uploadRes.json()) as { id: string }).id);
+  }
+
+  return { clientId, projectId, sessionId, shotIds };
 }
 
 test.describe('@P1-06 @S1 @AC03 @AC07 @browser Nginx finding creation, revisit, evidence reuse and private access', () => {
@@ -348,6 +411,326 @@ test.describe('@P1-06 @S1 @AC03 @AC07 @browser Nginx finding creation, revisit, 
     expect(detailBody.events[0]!.eventType).toBe('Created');
     expect(detailBody.evidenceLinks).toHaveLength(2);
     expect(detailBody.evidenceLinks.map((link) => link.evidence.id).sort()).toEqual([...shotIds].sort());
+    expect(pageErrors).toEqual([]);
+  });
+
+  for (const retryStatus of [408, 429] as const) {
+    test(`forwards the first finding POST once, drops its 201 response, preserves submissionId and payload across HTTP ${retryStatus} on retry, and opens the original finding on the third request`, async ({
+      page,
+      baseURL,
+    }) => {
+      test.setTimeout(180_000);
+      const origin = new URL(baseURL!).origin;
+      const pageErrors: string[] = [];
+      page.on('pageerror', (err) => pageErrors.push(err.message));
+
+      const label = `Retry HTTP ${retryStatus}`;
+      const { clientId, projectId, sessionId, shotIds } = await seedFindingRetryFixture(
+        page,
+        origin,
+        label,
+      );
+
+      await page.goto(`/clients/${clientId}/projects/${projectId}/findings/new?sessionId=${sessionId}`);
+      await expect(page.getByRole('heading', { level: 1, name: 'Record a finding' })).toBeVisible();
+      await page.getByLabel('Finding title', { exact: true }).fill(`Lost response ${retryStatus} check`);
+      await page.getByLabel('Severity', { exact: true }).selectOption('Critical');
+      await page.getByLabel('Description', { exact: true }).fill(`Checkout retry hits HTTP ${retryStatus}.`);
+      await page
+        .getByLabel('Steps to reproduce', { exact: true })
+        .fill(`Submit once; drop 201; retry into ${retryStatus}; retry again`);
+      await page.getByLabel('Expected result', { exact: true }).fill('Exactly one finding is recorded');
+      await page
+        .getByLabel('Actual result', { exact: true })
+        .fill(`First 201 lost and second attempt returned HTTP ${retryStatus}`);
+      await page.getByRole('checkbox', { name: new RegExp(`${label} screenshot alpha`) }).check();
+      await page.getByRole('checkbox', { name: new RegExp(`${label} screenshot beta`) }).check();
+
+      let postCount = 0;
+      let firstCreatedFindingId: string | null = null;
+      const postedPayloads: Array<Record<string, unknown>> = [];
+
+      await page.route(`**/api/v1/projects/${projectId}/findings`, async (route) => {
+        if (route.request().method() !== 'POST') {
+          await route.continue();
+          return;
+        }
+        postCount += 1;
+        postedPayloads.push(route.request().postDataJSON() as Record<string, unknown>);
+        if (postCount === 1) {
+          const upstream = await route.fetch();
+          expect(upstream.status()).toBe(201);
+          const created = (await upstream.json()) as { id: string };
+          firstCreatedFindingId = created.id;
+          await upstream.dispose();
+          await route.abort('connectionreset');
+          return;
+        }
+        if (postCount === 2) {
+          await route.fulfill({
+            status: retryStatus,
+            contentType: 'application/json',
+            body: JSON.stringify(
+              retryStatus === 408
+                ? { code: 'REQUEST_TIMEOUT', message: 'Request timed out.' }
+                : { code: 'TOO_MANY_REQUESTS', message: 'Too many requests.' },
+            ),
+          });
+          return;
+        }
+        await route.continue();
+      });
+
+      // 1. First POST succeeds on API, then response is dropped before reaching Chromium.
+      await page.getByRole('button', { name: 'Save finding' }).click();
+      const summary = page.locator('#finding-error-summary');
+      await expect(summary).toBeFocused();
+      await expect(summary).toContainText('same submission ID');
+      await expect(page.getByLabel('Finding title', { exact: true })).toBeDisabled();
+      await expect(
+        page.getByRole('checkbox', { name: new RegExp(`${label} screenshot alpha`) }),
+      ).toBeDisabled();
+      await expect(
+        page.getByRole('checkbox', { name: new RegExp(`${label} screenshot beta`) }),
+      ).toBeChecked();
+      expect(firstCreatedFindingId).toMatch(/^[0-9a-f-]{36}$/i);
+
+      // 2. Manual retry hits HTTP 408 or 429: form must remain locked with the same submission ID and offer manual retry.
+      await page.getByRole('button', { name: 'Retry saving finding' }).click();
+      await expect(summary).toBeFocused();
+      await expect(summary).toContainText(
+        retryStatus === 408 ? 'timed out' : 'Too many requests',
+      );
+      await expect(summary).toContainText('same submission ID');
+      await expect(page.getByLabel('Finding title', { exact: true })).toHaveValue(
+        `Lost response ${retryStatus} check`,
+      );
+      await expect(page.getByLabel('Finding title', { exact: true })).toBeDisabled();
+      await expect(
+        page.getByRole('checkbox', { name: new RegExp(`${label} screenshot alpha`) }),
+      ).toBeChecked();
+      await expect(
+        page.getByRole('checkbox', { name: new RegExp(`${label} screenshot alpha`) }),
+      ).toBeDisabled();
+      await expect(
+        page.getByRole('checkbox', { name: new RegExp(`${label} screenshot beta`) }),
+      ).toBeChecked();
+      await expect(page.getByRole('button', { name: 'Retry saving finding' })).toBeEnabled();
+      expect(postCount).toBe(2);
+
+      // 3. Third request forwards to Nginx/API and opens the original finding without duplicates.
+      await page.getByRole('button', { name: 'Retry saving finding' }).click();
+      await page.waitForURL(/\/findings\/[0-9a-f-]{36}$/i);
+      await expect(
+        page.getByRole('heading', { level: 1, name: `Lost response ${retryStatus} check` }),
+      ).toBeVisible();
+
+      expect(postCount).toBe(3);
+      expect(postedPayloads).toHaveLength(3);
+      const firstSubmissionId = postedPayloads[0]!.submissionId;
+      expect(typeof firstSubmissionId).toBe('string');
+      expect(firstSubmissionId).toMatch(/^[0-9a-f-]{36}$/i);
+      expect(firstSubmissionId).not.toBe(firstCreatedFindingId);
+      expect(postedPayloads[1]).toEqual(postedPayloads[0]);
+      expect(postedPayloads[2]).toEqual(postedPayloads[0]);
+
+      const openedFindingId = new URL(page.url()).pathname.split('/').pop()!;
+      expect(openedFindingId).toBe(firstCreatedFindingId);
+
+      const listRes = await page.request.get(`/api/v1/projects/${projectId}/findings`);
+      expect(listRes.status()).toBe(200);
+      const listBody = (await listRes.json()) as { items: Array<{ id: string }> };
+      expect(listBody.items.map((item) => item.id)).toEqual([firstCreatedFindingId]);
+
+      const detailRes = await page.request.get(
+        `/api/v1/projects/${projectId}/findings/${firstCreatedFindingId!}`,
+      );
+      expect(detailRes.status()).toBe(200);
+      const detailBody = (await detailRes.json()) as {
+        id: string;
+        events: Array<{ eventType: string }>;
+        evidenceLinks: Array<{ evidence: { id: string } }>;
+      };
+      expect(detailBody.id).toBe(firstCreatedFindingId);
+      expect(detailBody.events).toHaveLength(1);
+      expect(detailBody.events[0]!.eventType).toBe('Created');
+      expect(detailBody.evidenceLinks).toHaveLength(2);
+      expect(detailBody.evidenceLinks.map((link) => link.evidence.id).sort()).toEqual(
+        [...shotIds].sort(),
+      );
+      expect(pageErrors).toEqual([]);
+    });
+  }
+
+  test('holds detail-page navigation deterministically after 201, blocks repeated submits, and opens the saved finding via the keyboard-accessible link without repeating POST', async ({
+    page,
+    baseURL,
+  }) => {
+    test.setTimeout(180_000);
+    const origin = new URL(baseURL!).origin;
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    const label = 'Nav Guard';
+    await page.setViewportSize({ width: 1280, height: 1600 });
+    const { clientId, projectId, sessionId, shotIds } = await seedFindingRetryFixture(
+      page,
+      origin,
+      label,
+    );
+
+    await page.goto(`/clients/${clientId}/projects/${projectId}/findings/new?sessionId=${sessionId}`);
+    await expect(page.getByRole('heading', { level: 1, name: 'Record a finding' })).toBeVisible();
+    await page.getByLabel('Finding title', { exact: true }).fill('Navigation guard duplicate check');
+    await page.getByLabel('Severity', { exact: true }).selectOption('High');
+    await page.getByLabel('Description', { exact: true }).fill('Slow detail-page load after 201.');
+    await page
+      .getByLabel('Steps to reproduce', { exact: true })
+      .fill('Save finding; attempt duplicate clicks while detail page GET is held');
+    await page.getByLabel('Expected result', { exact: true }).fill('Form stays locked and navigates once');
+    await page.getByLabel('Actual result', { exact: true }).fill('Detail page GET delayed deterministically');
+    await page.getByRole('checkbox', { name: new RegExp(`${label} screenshot alpha`) }).check();
+    await page.getByRole('checkbox', { name: new RegExp(`${label} screenshot beta`) }).check();
+
+    let postCount = 0;
+    let createdFindingId: string | null = null;
+    await page.route(`**/api/v1/projects/${projectId}/findings`, async (route) => {
+      if (route.request().method() !== 'POST') {
+        await route.continue();
+        return;
+      }
+      postCount += 1;
+      const upstream = await route.fetch();
+      const rawBody = await upstream.text();
+      if (postCount === 1) {
+        expect(upstream.status()).toBe(201);
+        createdFindingId = (JSON.parse(rawBody) as { id: string }).id;
+      }
+      await route.fulfill({
+        status: upstream.status(),
+        headers: upstream.headers(),
+        body: rawBody,
+      });
+      await upstream.dispose();
+    });
+
+    let signalDetailGet1Started!: () => void;
+    const detailGet1Started = new Promise<void>((resolve) => {
+      signalDetailGet1Started = resolve;
+    });
+    let releaseDetailGet1!: () => void;
+    const detailGet1Released = new Promise<void>((resolve) => {
+      releaseDetailGet1 = resolve;
+    });
+    let signalDetailGet2Started!: () => void;
+    const detailGet2Started = new Promise<void>((resolve) => {
+      signalDetailGet2Started = resolve;
+    });
+    let releaseDetailGet2!: () => void;
+    const detailGet2Released = new Promise<void>((resolve) => {
+      releaseDetailGet2 = resolve;
+    });
+    let detailGetCount = 0;
+    const detailGetUrls: string[] = [];
+
+    await page.route(
+      new RegExp(`/clients/${clientId}/projects/${projectId}/findings/[0-9a-f-]{36}$`, 'i'),
+      async (route) => {
+        if (route.request().method() !== 'GET') {
+          await route.continue();
+          return;
+        }
+        detailGetCount += 1;
+        detailGetUrls.push(new URL(route.request().url()).pathname);
+        if (detailGetCount === 1) {
+          signalDetailGet1Started();
+          await detailGet1Released;
+          await route.continue().catch(() => {});
+          return;
+        }
+        if (detailGetCount === 2) {
+          signalDetailGet2Started();
+          await detailGet2Released;
+          await route.continue().catch(() => {});
+          return;
+        }
+        await route.continue();
+      },
+    );
+
+    try {
+      const saveButton = page.getByRole('button', { name: 'Save finding' });
+      const titleInput = page.getByLabel('Finding title', { exact: true });
+      await saveButton.scrollIntoViewIfNeeded();
+      const saveBox = await saveButton.boundingBox();
+      const titleBox = await titleInput.boundingBox();
+      expect(saveBox).not.toBeNull();
+      expect(titleBox).not.toBeNull();
+
+      await saveButton.click();
+      await detailGet1Started;
+
+      expect(postCount).toBe(1);
+      expect(createdFindingId).toMatch(/^[0-9a-f-]{36}$/i);
+      const expectedDetailPath = `/clients/${clientId}/projects/${projectId}/findings/${createdFindingId!}`;
+      expect(detailGetUrls[0]).toBe(expectedDetailPath);
+
+      // While GET #1 is held pending, #finding-saved-summary is synchronously focused; Enter must not submit again.
+      await page.keyboard.press('Enter');
+      expect(postCount).toBe(1);
+      expect(detailGetCount).toBe(1);
+
+      // Tab from the focused saved status banner lands on the keyboard-accessible link; Enter issues GET #2 (no POST).
+      await page.keyboard.press('Tab');
+      await page.keyboard.press('Enter');
+      await detailGet2Started;
+      expect(postCount).toBe(1);
+      expect(detailGetCount).toBe(2);
+      expect(detailGetUrls[1]).toBe(expectedDetailPath);
+
+      // While GET #2 is held pending, real mouse clicks on the form/submit area and Enter cannot trigger another POST.
+      await page.mouse.click(saveBox!.x + saveBox!.width / 2, saveBox!.y + saveBox!.height / 2);
+      await page.mouse.click(saveBox!.x + saveBox!.width / 2, saveBox!.y + saveBox!.height / 2);
+      await page.mouse.click(titleBox!.x + titleBox!.width / 2, titleBox!.y + titleBox!.height / 2);
+      await page.keyboard.press('Enter');
+      expect(postCount).toBe(1);
+
+      // Release GET #2 so the detail page finishes loading through Nginx.
+      releaseDetailGet2();
+      await page.waitForURL(new RegExp(`/findings/${createdFindingId!}$`, 'i'));
+      await expect(
+        page.getByRole('heading', { level: 1, name: 'Navigation guard duplicate check' }),
+      ).toBeVisible();
+    } finally {
+      releaseDetailGet1();
+      releaseDetailGet2();
+      await page.unrouteAll({ behavior: 'ignoreErrors' });
+    }
+
+    expect(postCount).toBe(1);
+    expect(detailGetCount).toBe(2);
+
+    const listRes = await page.request.get(`/api/v1/projects/${projectId}/findings`);
+    expect(listRes.status()).toBe(200);
+    const listBody = (await listRes.json()) as { items: Array<{ id: string }> };
+    expect(listBody.items.map((item) => item.id)).toEqual([createdFindingId]);
+
+    const detailRes = await page.request.get(
+      `/api/v1/projects/${projectId}/findings/${createdFindingId!}`,
+    );
+    expect(detailRes.status()).toBe(200);
+    const detailBody = (await detailRes.json()) as {
+      id: string;
+      events: Array<{ eventType: string }>;
+      evidenceLinks: Array<{ evidence: { id: string } }>;
+    };
+    expect(detailBody.id).toBe(createdFindingId);
+    expect(detailBody.events).toHaveLength(1);
+    expect(detailBody.events[0]!.eventType).toBe('Created');
+    expect(detailBody.evidenceLinks).toHaveLength(2);
+    expect(detailBody.evidenceLinks.map((link) => link.evidence.id).sort()).toEqual(
+      [...shotIds].sort(),
+    );
     expect(pageErrors).toEqual([]);
   });
 });

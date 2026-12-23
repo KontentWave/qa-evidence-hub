@@ -6,6 +6,7 @@ import type {
   TestSessionSummary,
 } from '@qa-evidence-hub/api-client';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   fetchAuthenticatedCsrfToken,
   navigateBrowser,
@@ -169,13 +170,17 @@ export function CreateFindingForm({
   const [unresolvedSubmission, setUnresolvedSubmission] =
     useState<UnresolvedFindingSubmission | null>(null);
   const [conflictSubmissionId, setConflictSubmissionId] = useState<string | null>(null);
+  const [confirmedFindingPath, setConfirmedFindingPath] = useState<string | null>(null);
+  const [navigationFailed, setNavigationFailed] = useState(false);
   const [errorState, setErrorState] = useState<FindingFormErrorState | null>(null);
   const [errorKey, setErrorKey] = useState(0);
   const errorSummaryRef = useRef<HTMLDivElement | null>(null);
+  const savedStatusRef = useRef<HTMLDivElement | null>(null);
   const csrfTokenRef = useRef<string | null>(null);
   const submittingRef = useRef(false);
   const unresolvedSubmissionRef = useRef<UnresolvedFindingSubmission | null>(null);
   const conflictSubmissionIdRef = useRef<string | null>(null);
+  const confirmedFindingPathRef = useRef<string | null>(null);
 
   const requestFetch: typeof globalThis.fetch = (input, init) => (fetchImpl ?? globalThis.fetch)(input, init);
 
@@ -189,8 +194,17 @@ export function CreateFindingForm({
     setConflictSubmissionId(next);
   };
 
+  const isFormLockedSync = (): boolean =>
+    submittingRef.current ||
+    unresolvedSubmissionRef.current !== null ||
+    conflictSubmissionIdRef.current !== null ||
+    confirmedFindingPathRef.current !== null;
+
   const inputsLocked =
-    submitting || unresolvedSubmission !== null || conflictSubmissionId !== null;
+    submitting ||
+    unresolvedSubmission !== null ||
+    conflictSubmissionId !== null ||
+    confirmedFindingPath !== null;
 
   useEffect(() => {
     if (errorState && errorSummaryRef.current) {
@@ -198,39 +212,33 @@ export function CreateFindingForm({
     }
   }, [errorState, errorKey]);
 
+  useEffect(() => {
+    if (confirmedFindingPath && savedStatusRef.current) {
+      savedStatusRef.current.focus();
+    }
+  }, [confirmedFindingPath]);
+
   const reportError = (next: FindingFormErrorState): void => {
     setErrorState(next);
     setErrorKey((prev) => prev + 1);
   };
 
   const handleOriginSessionChange = (nextSessionId: string): void => {
-    if (
-      submittingRef.current ||
-      unresolvedSubmissionRef.current !== null ||
-      conflictSubmissionIdRef.current !== null
-    ) {
+    if (isFormLockedSync()) {
       return;
     }
     setOriginSessionId(nextSessionId);
   };
 
   const setValue = (key: keyof typeof values, value: string): void => {
-    if (
-      submittingRef.current ||
-      unresolvedSubmissionRef.current !== null ||
-      conflictSubmissionIdRef.current !== null
-    ) {
+    if (isFormLockedSync()) {
       return;
     }
     setValues((prev) => ({ ...prev, [key]: value }));
   };
 
   const toggleEvidence = (evidenceId: string, selected: boolean): void => {
-    if (
-      submittingRef.current ||
-      unresolvedSubmissionRef.current !== null ||
-      conflictSubmissionIdRef.current !== null
-    ) {
+    if (isFormLockedSync()) {
       return;
     }
     setSelectedEvidence((prev) => {
@@ -245,7 +253,7 @@ export function CreateFindingForm({
   };
 
   const startFreshSubmissionFromCurrentDraft = (): void => {
-    if (submittingRef.current) {
+    if (submittingRef.current || confirmedFindingPathRef.current !== null) {
       return;
     }
     updateUnresolvedSubmission(null);
@@ -254,7 +262,7 @@ export function CreateFindingForm({
   };
 
   const loadOlderSessions = async (): Promise<void> => {
-    if (!sessionsCursor || sessionsLoading || inputsLocked) {
+    if (!sessionsCursor || sessionsLoading || inputsLocked || isFormLockedSync()) {
       return;
     }
     setSessionsLoading(true);
@@ -286,7 +294,12 @@ export function CreateFindingForm({
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
-    if (submittingRef.current || submitting) {
+    if (
+      submittingRef.current ||
+      submitting ||
+      confirmedFindingPathRef.current !== null ||
+      confirmedFindingPath !== null
+    ) {
       return;
     }
     if (conflictSubmissionIdRef.current !== null || conflictSubmissionId !== null) {
@@ -298,6 +311,7 @@ export function CreateFindingForm({
       return;
     }
 
+    const hadUnresolvedSubmission = unresolvedSubmissionRef.current !== null;
     let activeAttempt = unresolvedSubmissionRef.current;
     if (!activeAttempt) {
       const trimmed = {
@@ -348,7 +362,7 @@ export function CreateFindingForm({
       };
     }
 
-    let postDispatched = unresolvedSubmissionRef.current !== null;
+    let postDispatched = hadUnresolvedSubmission;
     submittingRef.current = true;
     setSubmitting(true);
     try {
@@ -376,7 +390,7 @@ export function CreateFindingForm({
         try {
           const created = (await response.json()) as { id?: unknown };
           if (typeof created?.id === 'string' && created.id.trim().length > 0) {
-            createdId = created.id;
+            createdId = created.id.trim();
           }
         } catch {
           createdId = null;
@@ -390,20 +404,41 @@ export function CreateFindingForm({
           });
           return;
         }
-        updateUnresolvedSubmission(null);
-        updateConflictSubmissionId(null);
-        setErrorState(null);
-        navigateBrowser(`/clients/${clientId}/projects/${projectId}/findings/${createdId}`, onNavigate);
+        const targetPath = `/clients/${encodeURIComponent(clientId)}/projects/${encodeURIComponent(projectId)}/findings/${encodeURIComponent(createdId)}`;
+        // Mark confirmed and commit disabled controls + saved-finding link synchronously before navigation starts.
+        confirmedFindingPathRef.current = targetPath;
+        flushSync(() => {
+          setConfirmedFindingPath(targetPath);
+          setNavigationFailed(false);
+          updateUnresolvedSubmission(null);
+          updateConflictSubmissionId(null);
+          setErrorState(null);
+        });
+        savedStatusRef.current?.focus();
+        try {
+          navigateBrowser(targetPath, onNavigate);
+        } catch {
+          setNavigationFailed(true);
+        }
         return;
       }
       if (response.status === 401) {
-        navigateBrowser('/login', onNavigate);
+        try {
+          navigateBrowser('/login', onNavigate);
+        } catch {
+          reportError({
+            summary: 'Your session expired. Sign in again before retrying.',
+            fieldIssues: [],
+          });
+        }
         return;
       }
       if (response.status === 403) {
         csrfTokenRef.current = null;
         reportError({
-          summary: 'Your browser security token expired or the origin check failed. Submit again to refresh it.',
+          summary: hadUnresolvedSubmission
+            ? 'Your browser security token expired or the origin check failed before confirming the earlier save. Retry saving to refresh it with the same submission ID.'
+            : 'Your browser security token expired or the origin check failed. Submit again to refresh it.',
           fieldIssues: [],
         });
         return;
@@ -420,15 +455,51 @@ export function CreateFindingForm({
           });
           return;
         }
+        if (hadUnresolvedSubmission) {
+          updateUnresolvedSubmission(activeAttempt);
+          reportError({
+            summary:
+              'This project is archived and cannot receive new findings. Check Findings to confirm whether your earlier save completed before leaving this page.',
+            fieldIssues: [],
+          });
+          return;
+        }
         updateUnresolvedSubmission(null);
         updateConflictSubmissionId(null);
         reportError({ summary: 'This project is archived and cannot receive new findings.', fieldIssues: [] });
         return;
       }
       if (response.status === 404) {
+        if (hadUnresolvedSubmission) {
+          updateUnresolvedSubmission(activeAttempt);
+          reportError({
+            summary:
+              'The project could not be found, so the earlier save outcome remains uncertain. Your entries are kept in memory (reloading clears them); check Findings or retry saving safely with the same submission ID.',
+            fieldIssues: [],
+          });
+          return;
+        }
         updateUnresolvedSubmission(null);
         updateConflictSubmissionId(null);
         reportError({ summary: 'The project could not be found.', fieldIssues: [] });
+        return;
+      }
+      if (response.status === 408) {
+        updateUnresolvedSubmission(activeAttempt);
+        reportError({
+          summary:
+            'The request timed out before confirming whether this finding was saved, so the outcome is uncertain. Your entries are kept in memory (reloading clears them); retry saving safely with the same submission ID.',
+          fieldIssues: [],
+        });
+        return;
+      }
+      if (response.status === 429) {
+        updateUnresolvedSubmission(activeAttempt);
+        reportError({
+          summary:
+            'Too many requests were sent before confirming whether this finding was saved, so the outcome is uncertain. Wait a moment, then retry saving safely with the same submission ID; your entries stay in memory only (reloading clears them).',
+          fieldIssues: [],
+        });
         return;
       }
       if (response.status >= 500) {
@@ -441,33 +512,52 @@ export function CreateFindingForm({
         return;
       }
 
-      updateUnresolvedSubmission(null);
-      updateConflictSubmissionId(null);
-      const errorBody = await readApiErrorBody(response);
-      const serverIssues: FieldIssueLink[] = [];
-      for (const entry of errorBody.fieldErrors ?? []) {
-        const mapped = API_FIELD_TO_CONTROL[entry.field];
-        if (mapped && !serverIssues.some((issue) => issue.fieldId === mapped.fieldId)) {
-          const isEvidence = entry.field === 'evidenceIds';
-          serverIssues.push(
-            isEvidence && entry.issues.some((issue) => issue.includes('"arrayMaxSize"'))
-              ? TOO_MANY_EVIDENCE
-              : isEvidence && entry.issues.some((issue) => issue.includes('readySameProjectEvidence'))
-              ? {
-                  fieldId: 'finding-evidence',
-                  message:
-                    'One or more selected screenshots are no longer Ready or do not belong to this project. Review the selection.',
-                }
-              : mapped,
-          );
+      if (response.status === 400) {
+        const errorBody = await readApiErrorBody(response);
+        const serverIssues: FieldIssueLink[] = [];
+        for (const entry of errorBody.fieldErrors ?? []) {
+          const mapped = API_FIELD_TO_CONTROL[entry.field];
+          if (mapped && !serverIssues.some((issue) => issue.fieldId === mapped.fieldId)) {
+            const isEvidence = entry.field === 'evidenceIds';
+            serverIssues.push(
+              isEvidence && entry.issues.some((issue) => issue.includes('"arrayMaxSize"'))
+                ? TOO_MANY_EVIDENCE
+                : isEvidence && entry.issues.some((issue) => issue.includes('readySameProjectEvidence'))
+                ? {
+                    fieldId: 'finding-evidence',
+                    message:
+                      'One or more selected screenshots are no longer Ready or do not belong to this project. Review the selection.',
+                  }
+                : mapped,
+            );
+          }
+        }
+        if (serverIssues.length > 0) {
+          updateUnresolvedSubmission(null);
+          updateConflictSubmissionId(null);
+          reportError({
+            summary: 'Correct the highlighted finding fields.',
+            fieldIssues: serverIssues,
+          });
+          return;
+        }
+        if (!hadUnresolvedSubmission) {
+          updateUnresolvedSubmission(null);
+          updateConflictSubmissionId(null);
+          reportError({
+            summary: 'Unable to save the finding. Check your input and try again.',
+            fieldIssues: [],
+          });
+          return;
         }
       }
+
+      // A failed or unexpected retry response cannot prove an earlier save failed; retain submissionId and payload.
+      updateUnresolvedSubmission(activeAttempt);
       reportError({
         summary:
-          serverIssues.length > 0
-            ? 'Correct the highlighted finding fields.'
-            : 'Unable to save the finding. Check your input and try again.',
-        fieldIssues: serverIssues,
+          'The workspace service returned an unexpected response before confirming whether this finding was saved, so the outcome is uncertain. Your entries are kept in memory (reloading clears them); retry saving safely with the same submission ID.',
+        fieldIssues: [],
       });
     } catch {
       if (postDispatched) {
@@ -521,6 +611,45 @@ export function CreateFindingForm({
 
   return (
     <form className="domain-form" noValidate onSubmit={(e) => void handleSubmit(e)}>
+      {confirmedFindingPath ? (
+        <div
+          aria-labelledby="finding-saved-heading"
+          className="status-banner status-banner--ready"
+          id="finding-saved-summary"
+          ref={savedStatusRef}
+          role="status"
+          tabIndex={-1}
+        >
+          <p className="status-heading" id="finding-saved-heading">
+            Finding saved
+          </p>
+          <p className="status-detail">
+            {navigationFailed
+              ? 'Automatic navigation did not complete. Open the saved finding below without submitting again.'
+              : 'Opening the finding detail page. If navigation stalls, open the saved finding below without submitting again.'}
+          </p>
+          <p className="status-detail">
+            <a
+              href={confirmedFindingPath}
+              onClick={
+                onNavigate
+                  ? (event) => {
+                      event.preventDefault();
+                      try {
+                        navigateBrowser(confirmedFindingPath, onNavigate);
+                      } catch {
+                        setNavigationFailed(true);
+                      }
+                    }
+                  : undefined
+              }
+            >
+              Open saved finding
+            </a>
+          </p>
+        </div>
+      ) : null}
+
       {errorState ? (
         <div
           aria-labelledby="finding-error-heading"
@@ -658,27 +787,31 @@ export function CreateFindingForm({
       />
 
       <p className="form-hint" id="finding-draft-storage-hint">
-        {unresolvedSubmission
-          ? 'Fields and screenshot selections are locked while this save is unconfirmed so retrying with the same submission ID cannot silently change your finding or create a duplicate. Drafts stay in memory only and are cleared on page reload; after a reload, check Findings before re-entering.'
-          : 'Unsaved finding drafts stay in browser memory only and are never written to browser storage; reloading this page clears unsaved entries.'}
+        {confirmedFindingPath
+          ? 'This finding has been saved and this form is locked to prevent duplicate submissions. Use the saved finding link above if navigation has not completed.'
+          : unresolvedSubmission
+            ? 'Fields and screenshot selections are locked while this save is unconfirmed so retrying with the same submission ID cannot silently change your finding or create a duplicate. Drafts stay in memory only and are cleared on page reload; after a reload, check Findings before re-entering.'
+            : 'Unsaved finding drafts stay in browser memory only and are never written to browser storage; reloading this page clears unsaved entries.'}
       </p>
 
       <div className="form-actions">
         <button
           aria-describedby="finding-draft-storage-hint"
           className="btn-primary"
-          disabled={submitting || conflictSubmissionId !== null}
+          disabled={submitting || conflictSubmissionId !== null || confirmedFindingPath !== null}
           type="submit"
         >
-          {unresolvedSubmission
-            ? submitting
-              ? 'Retrying finding…'
-              : 'Retry saving finding'
-            : submitting
-              ? 'Saving finding…'
-              : 'Save finding'}
+          {confirmedFindingPath
+            ? 'Finding saved'
+            : unresolvedSubmission
+              ? submitting
+                ? 'Retrying finding…'
+                : 'Retry saving finding'
+              : submitting
+                ? 'Saving finding…'
+                : 'Save finding'}
         </button>
-        {conflictSubmissionId ? (
+        {conflictSubmissionId && !confirmedFindingPath ? (
           <button
             className="btn-secondary"
             disabled={submitting}

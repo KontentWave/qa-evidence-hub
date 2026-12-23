@@ -580,28 +580,508 @@ describe('P1-06 finding pages and accessible forms', () => {
     expect(errorSpy).not.toHaveBeenCalled();
   });
 
-  it('unlocks editing after confirmed 400 validation rejection, generates a distinct submissionId for an intentional identical finding, and distinguishes FINDING_SUBMISSION_CONFLICT from archived-project 409 with focus', async () => {
-    const seenSubmissionIds: string[] = [];
-    let mode: 'reject400' | 'ok1' | 'ok2' | 'subConflict' | 'archivedConflict' | 'ok3' = 'reject400';
+  it('retains the original submissionId and exact payload across HTTP 408 on retry after a lost confirmation', async () => {
+    const localSetSpy = vi.spyOn(Storage.prototype, 'setItem');
+    const logSpy = vi.spyOn(console, 'log');
+    const warnSpy = vi.spyOn(console, 'warn');
+    const errorSpy = vi.spyOn(console, 'error');
+
+    type SubmittedFindingBody = {
+      submissionId: string;
+      originSessionId: string;
+      title: string;
+      description: string;
+      severity: string;
+      steps: string;
+      expectedResult: string;
+      actualResult: string;
+      evidenceIds: string[];
+    };
+
+    const postedBodies: SubmittedFindingBody[] = [];
+    let postAttempt = 0;
 
     const fetchImpl = vi.fn<typeof globalThis.fetch>(async (input, init) => {
       if (String(input) === '/api/v1/auth/csrf') {
         return jsonResponse(200, { csrfToken: 'csrf-token' });
       }
+      postAttempt += 1;
+      postedBodies.push(JSON.parse(String(init?.body)) as SubmittedFindingBody);
+      if (postAttempt === 1) {
+        // First POST succeeded server-side, but its 201 confirmation was lost in transit.
+        throw new TypeError('connection reset');
+      }
+      if (postAttempt === 2) {
+        return jsonResponse(408, { code: 'REQUEST_TIMEOUT', message: 'Request timed out.' });
+      }
+      return jsonResponse(201, { id: FINDING_ID });
+    });
+
+    const onNavigate = vi.fn();
+    render(
+      <CreateFindingForm
+        clientId={CLIENT_ID}
+        defaultSessionId={SESSION_ID}
+        fetchImpl={fetchImpl}
+        initialEvidence={[
+          evidence(EVIDENCE_NEW, 'Newest capture'),
+          evidence(EVIDENCE_OLD, 'Second capture', OLD_SESSION_ID),
+        ]}
+        initialEvidenceCursor={null}
+        initialSessions={[SESSION]}
+        initialSessionsCursor={null}
+        onNavigate={onNavigate}
+        ownerTimezone="Europe/Bratislava"
+        projectId={PROJECT_ID}
+      />,
+    );
+
+    const firstBox = screen.getByRole('checkbox', { name: /Newest capture/ }) as HTMLInputElement;
+    const secondBox = screen.getByRole('checkbox', { name: /Second capture/ }) as HTMLInputElement;
+    fireEvent.click(firstBox);
+    fireEvent.click(secondBox);
+    fillRequiredText();
+
+    // Attempt 1: confirmation lost -> form locks and retains submissionId A.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+    });
+    expect(postedBodies).toHaveLength(1);
+    const lostAlert = await screen.findByRole('alert');
+    await waitFor(() => expect(document.activeElement).toBe(lostAlert));
+    expect(screen.getByRole('button', { name: 'Retry saving finding' })).toBeTruthy();
+
+    // Attempt 2: manual retry receives HTTP 408 -> must stay locked with submissionId A and not auto-retry.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Retry saving finding' }));
+    });
+    expect(postedBodies).toHaveLength(2);
+    const timeoutAlert = await screen.findByRole('alert');
+    await waitFor(() => expect(document.activeElement).toBe(timeoutAlert));
+    expect(timeoutAlert.textContent).toContain('timed out');
+    expect(timeoutAlert.textContent).toContain('same submission ID');
+
+    const titleInput = screen.getByLabelText('Finding title') as HTMLInputElement;
+    const severitySelect = screen.getByLabelText('Severity') as HTMLSelectElement;
+    const descriptionInput = screen.getByLabelText('Description') as HTMLTextAreaElement;
+    expect(titleInput.disabled).toBe(true);
+    expect(severitySelect.disabled).toBe(true);
+    expect(descriptionInput.disabled).toBe(true);
+    expect(firstBox.disabled).toBe(true);
+    expect(secondBox.disabled).toBe(true);
+    expect(firstBox.checked).toBe(true);
+    expect(secondBox.checked).toBe(true);
+
+    // Locked controls must ignore synthetic edit attempts.
+    fireEvent.change(titleInput, { target: { value: 'Edited after 408' } });
+    fireEvent.click(firstBox);
+    expect(titleInput.value).toBe('Payment fails');
+    expect(firstBox.checked).toBe(true);
+
+    // No automatic retry loop; manual retry button remains enabled and explicit.
+    const retryButton = screen.getByRole('button', { name: 'Retry saving finding' }) as HTMLButtonElement;
+    expect(retryButton.disabled).toBe(false);
+    expect(postedBodies).toHaveLength(2);
+
+    // Attempt 3: manual retry succeeds with 201 and reuses submissionId A and exact payload.
+    await act(async () => {
+      fireEvent.click(retryButton);
+    });
+    await waitFor(() =>
+      expect(onNavigate).toHaveBeenCalledWith(
+        `/clients/${CLIENT_ID}/projects/${PROJECT_ID}/findings/${FINDING_ID}`,
+      ),
+    );
+
+    expect(postedBodies).toHaveLength(3);
+    const firstSubmissionId = postedBodies[0]!.submissionId;
+    expect(firstSubmissionId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(postedBodies.map((b) => b.submissionId)).toEqual([
+      firstSubmissionId,
+      firstSubmissionId,
+      firstSubmissionId,
+    ]);
+    expect(postedBodies[1]).toEqual(postedBodies[0]);
+    expect(postedBodies[2]).toEqual(postedBodies[0]);
+    expect(postedBodies[0]!.evidenceIds).toEqual([EVIDENCE_NEW, EVIDENCE_OLD]);
+
+    expect(localSetSpy).not.toHaveBeenCalled();
+    expect(logSpy).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it('retains the original submissionId and exact payload across HTTP 429 on retry after a lost confirmation', async () => {
+    const localSetSpy = vi.spyOn(Storage.prototype, 'setItem');
+    const logSpy = vi.spyOn(console, 'log');
+    const warnSpy = vi.spyOn(console, 'warn');
+    const errorSpy = vi.spyOn(console, 'error');
+
+    type SubmittedFindingBody = {
+      submissionId: string;
+      originSessionId: string;
+      title: string;
+      description: string;
+      severity: string;
+      steps: string;
+      expectedResult: string;
+      actualResult: string;
+      evidenceIds: string[];
+    };
+
+    const postedBodies: SubmittedFindingBody[] = [];
+    let postAttempt = 0;
+
+    const fetchImpl = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      if (String(input) === '/api/v1/auth/csrf') {
+        return jsonResponse(200, { csrfToken: 'csrf-token' });
+      }
+      postAttempt += 1;
+      postedBodies.push(JSON.parse(String(init?.body)) as SubmittedFindingBody);
+      if (postAttempt === 1) {
+        // First POST succeeded server-side, but its 201 confirmation was lost in transit.
+        throw new TypeError('connection reset');
+      }
+      if (postAttempt === 2) {
+        return jsonResponse(429, { code: 'TOO_MANY_REQUESTS', message: 'Too many requests.' });
+      }
+      return jsonResponse(201, { id: FINDING_ID });
+    });
+
+    const onNavigate = vi.fn();
+    render(
+      <CreateFindingForm
+        clientId={CLIENT_ID}
+        defaultSessionId={SESSION_ID}
+        fetchImpl={fetchImpl}
+        initialEvidence={[
+          evidence(EVIDENCE_NEW, 'Newest capture'),
+          evidence(EVIDENCE_OLD, 'Second capture', OLD_SESSION_ID),
+        ]}
+        initialEvidenceCursor={null}
+        initialSessions={[SESSION]}
+        initialSessionsCursor={null}
+        onNavigate={onNavigate}
+        ownerTimezone="Europe/Bratislava"
+        projectId={PROJECT_ID}
+      />,
+    );
+
+    const firstBox = screen.getByRole('checkbox', { name: /Newest capture/ }) as HTMLInputElement;
+    const secondBox = screen.getByRole('checkbox', { name: /Second capture/ }) as HTMLInputElement;
+    fireEvent.click(firstBox);
+    fireEvent.click(secondBox);
+    fillRequiredText();
+
+    // Attempt 1: confirmation lost -> form locks and retains submissionId A.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+    });
+    expect(postedBodies).toHaveLength(1);
+    const lostAlert = await screen.findByRole('alert');
+    await waitFor(() => expect(document.activeElement).toBe(lostAlert));
+
+    // Attempt 2: manual retry receives HTTP 429 -> must stay locked with submissionId A and not auto-retry.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Retry saving finding' }));
+    });
+    expect(postedBodies).toHaveLength(2);
+    const rateLimitAlert = await screen.findByRole('alert');
+    await waitFor(() => expect(document.activeElement).toBe(rateLimitAlert));
+    expect(rateLimitAlert.textContent).toMatch(/rate[- ]limit|too many requests/i);
+    expect(rateLimitAlert.textContent).toContain('same submission ID');
+
+    const titleInput = screen.getByLabelText('Finding title') as HTMLInputElement;
+    const stepsInput = screen.getByLabelText('Steps to reproduce') as HTMLTextAreaElement;
+    expect(titleInput.disabled).toBe(true);
+    expect(stepsInput.disabled).toBe(true);
+    expect(firstBox.disabled).toBe(true);
+    expect(secondBox.disabled).toBe(true);
+    expect(firstBox.checked).toBe(true);
+    expect(secondBox.checked).toBe(true);
+
+    // Locked controls must ignore synthetic edit attempts.
+    fireEvent.change(titleInput, { target: { value: 'Edited after 429' } });
+    fireEvent.click(secondBox);
+    expect(titleInput.value).toBe('Payment fails');
+    expect(secondBox.checked).toBe(true);
+
+    // No automatic retry loop; manual retry button remains enabled and explicit.
+    const retryButton = screen.getByRole('button', { name: 'Retry saving finding' }) as HTMLButtonElement;
+    expect(retryButton.disabled).toBe(false);
+    expect(postedBodies).toHaveLength(2);
+
+    // Attempt 3: manual retry succeeds with 201 and reuses submissionId A and exact payload.
+    await act(async () => {
+      fireEvent.click(retryButton);
+    });
+    await waitFor(() =>
+      expect(onNavigate).toHaveBeenCalledWith(
+        `/clients/${CLIENT_ID}/projects/${PROJECT_ID}/findings/${FINDING_ID}`,
+      ),
+    );
+
+    expect(postedBodies).toHaveLength(3);
+    const firstSubmissionId = postedBodies[0]!.submissionId;
+    expect(firstSubmissionId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(postedBodies.map((b) => b.submissionId)).toEqual([
+      firstSubmissionId,
+      firstSubmissionId,
+      firstSubmissionId,
+    ]);
+    expect(postedBodies[1]).toEqual(postedBodies[0]);
+    expect(postedBodies[2]).toEqual(postedBodies[0]);
+    expect(postedBodies[0]!.evidenceIds).toEqual([EVIDENCE_NEW, EVIDENCE_OLD]);
+
+    expect(localSetSpy).not.toHaveBeenCalled();
+    expect(logSpy).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it('retains an unresolved submission across unexpected retry failures and CSRF refresh without starting a new submission ID', async () => {
+    const postedSubmissionIds: string[] = [];
+    let csrfCalls = 0;
+    let postAttempt = 0;
+
+    const fetchImpl = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      if (String(input) === '/api/v1/auth/csrf') {
+        csrfCalls += 1;
+        return jsonResponse(200, { csrfToken: `csrf-token-${csrfCalls}` });
+      }
+      postAttempt += 1;
+      const body = JSON.parse(String(init?.body)) as { submissionId: string };
+      postedSubmissionIds.push(body.submissionId);
+      if (postAttempt === 1) {
+        throw new TypeError('connection reset');
+      }
+      if (postAttempt === 2) {
+        return jsonResponse(422, { code: 'UNPROCESSABLE', message: 'Unexpected intermediary status.' });
+      }
+      if (postAttempt === 3) {
+        return jsonResponse(403, { code: 'FORBIDDEN', message: 'CSRF expired.' });
+      }
+      return jsonResponse(201, { id: FINDING_ID });
+    });
+
+    const onNavigate = renderCreateForm(fetchImpl);
+    fireEvent.click(screen.getByRole('checkbox', { name: /Newest capture/ }));
+    fillRequiredText();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Retry saving finding' }));
+    });
+    expect((screen.getByLabelText('Finding title') as HTMLInputElement).disabled).toBe(true);
+    expect(screen.getByRole('button', { name: 'Retry saving finding' })).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Retry saving finding' }));
+    });
+    expect(screen.getByRole('alert').textContent).toContain('security token expired');
+    expect((screen.getByLabelText('Finding title') as HTMLInputElement).disabled).toBe(true);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Retry saving finding' }));
+    });
+    await waitFor(() =>
+      expect(onNavigate).toHaveBeenCalledWith(
+        `/clients/${CLIENT_ID}/projects/${PROJECT_ID}/findings/${FINDING_ID}`,
+      ),
+    );
+    expect(csrfCalls).toBe(2);
+    expect(postedSubmissionIds).toHaveLength(4);
+    expect(new Set(postedSubmissionIds).size).toBe(1);
+  });
+
+  it('guards the form synchronously before navigation on 201, blocks repeated clicks, Enter and direct submits while navigation is pending or fails, shows a keyboard-accessible saved-finding link, and issues a fresh submissionId on a newly mounted form', async () => {
+    const expectedPath = `/clients/${CLIENT_ID}/projects/${PROJECT_ID}/findings/${FINDING_ID}`;
+    const firstFormPosts: string[] = [];
+    const fetchImpl = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      if (String(input) === '/api/v1/auth/csrf') {
+        return jsonResponse(200, { csrfToken: 'csrf-token' });
+      }
+      const parsed = JSON.parse(String(init?.body)) as { submissionId: string };
+      firstFormPosts.push(parsed.submissionId);
+      return jsonResponse(201, { id: FINDING_ID });
+    });
+
+    let formRef: HTMLFormElement | null = null;
+    // Hold navigation pending (does not unmount) AND attempt a synchronous submit right inside onNavigate.
+    const onNavigate = vi.fn((targetPath: string) => {
+      expect(targetPath).toBe(expectedPath);
+      if (formRef) {
+        fireEvent.submit(formRef);
+      }
+    });
+
+    renderCreateForm(fetchImpl, onNavigate);
+    fireEvent.click(screen.getByRole('checkbox', { name: /Newest capture/ }));
+    fillRequiredText();
+    formRef = screen.getByRole('button', { name: 'Save finding' }).closest('form')!;
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+    });
+
+    await waitFor(() => expect(onNavigate).toHaveBeenCalledTimes(1));
+    expect(firstFormPosts).toHaveLength(1);
+
+    // Form controls and submit button remain permanently locked while navigation is pending.
+    const titleInput = screen.getByLabelText('Finding title') as HTMLInputElement;
+    const newestCheckbox = screen.getByRole('checkbox', { name: /Newest capture/ }) as HTMLInputElement;
+    const submitButton = formRef.querySelector('button[type="submit"]') as HTMLButtonElement;
+    expect(titleInput.disabled).toBe(true);
+    expect(newestCheckbox.disabled).toBe(true);
+    expect(submitButton.disabled).toBe(true);
+
+    // Repeated clicks, Enter, and direct form submission must not trigger another POST.
+    await act(async () => {
+      fireEvent.click(submitButton);
+      fireEvent.click(submitButton);
+      fireEvent.keyDown(titleInput, { key: 'Enter', code: 'Enter' });
+      fireEvent.keyDown(formRef!, { key: 'Enter', code: 'Enter' });
+      fireEvent.submit(formRef!);
+    });
+    expect(firstFormPosts).toHaveLength(1);
+
+    // Stalled/pending navigation displays a focused status banner with a keyboard-accessible link to the saved finding.
+    const savedStatus = await screen.findByRole('status', { name: /finding saved/i });
+    await waitFor(() => expect(document.activeElement).toBe(savedStatus));
+    const savedLink = screen.getByRole('link', { name: /open saved finding/i });
+    expect(savedLink.getAttribute('href')).toBe(expectedPath);
+
+    // Opening the saved-finding link must never repeat the POST.
+    await act(async () => {
+      fireEvent.click(savedLink);
+    });
+    expect(onNavigate).toHaveBeenCalledTimes(2);
+    expect(onNavigate).toHaveBeenLastCalledWith(expectedPath);
+    expect(firstFormPosts).toHaveLength(1);
+
+    // Navigation throwing synchronously must also stay confirmed (never falling into retry/error state).
+    cleanup();
+    const failNavPosts: string[] = [];
+    const failNavFetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      if (String(input) === '/api/v1/auth/csrf') {
+        return jsonResponse(200, { csrfToken: 'csrf-token' });
+      }
+      failNavPosts.push((JSON.parse(String(init?.body)) as { submissionId: string }).submissionId);
+      return jsonResponse(201, { id: FINDING_ID });
+    });
+    let shouldThrowNav = true;
+    const throwingNavigate = vi.fn(() => {
+      if (shouldThrowNav) {
+        shouldThrowNav = false;
+        throw new Error('navigation blocked');
+      }
+    });
+    renderCreateForm(failNavFetch, throwingNavigate);
+    fireEvent.click(screen.getByRole('checkbox', { name: /Newest capture/ }));
+    fillRequiredText();
+    const failedNavForm = screen.getByRole('button', { name: 'Save finding' }).closest('form')!;
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry saving finding' })).toBeNull();
+    expect((failedNavForm.querySelector('button[type="submit"]') as HTMLButtonElement).disabled).toBe(true);
+    const fallbackLink = screen.getByRole('link', { name: /open saved finding/i });
+    expect(fallbackLink.getAttribute('href')).toBe(expectedPath);
+    await act(async () => {
+      fireEvent.submit(failedNavForm);
+      fireEvent.click(fallbackLink);
+    });
+    expect(throwingNavigate).toHaveBeenCalledTimes(2);
+    expect(failNavPosts).toHaveLength(1);
+
+    // Mounting a fresh form for a deliberate identical finding generates a distinct submissionId.
+    cleanup();
+    const freshFormPosts: string[] = [];
+    const freshFetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      if (String(input) === '/api/v1/auth/csrf') {
+        return jsonResponse(200, { csrfToken: 'csrf-token' });
+      }
+      freshFormPosts.push((JSON.parse(String(init?.body)) as { submissionId: string }).submissionId);
+      return jsonResponse(201, { id: '55555555-6666-4777-8888-999999999990' });
+    });
+    const freshNavigate = vi.fn();
+    renderCreateForm(freshFetch, freshNavigate);
+    fireEvent.click(screen.getByRole('checkbox', { name: /Newest capture/ }));
+    fillRequiredText();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+    });
+    await waitFor(() =>
+      expect(freshNavigate).toHaveBeenCalledWith(
+        `/clients/${CLIENT_ID}/projects/${PROJECT_ID}/findings/55555555-6666-4777-8888-999999999990`,
+      ),
+    );
+    expect(freshFormPosts).toHaveLength(1);
+    expect(freshFormPosts[0]).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(freshFormPosts[0]).not.toBe(firstFormPosts[0]);
+  });
+
+  it('unlocks editing after confirmed 400 validation rejection without locking out subsequent save', async () => {
+    const seenSubmissionIds: string[] = [];
+    let attempt = 0;
+
+    const fetchImpl = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      if (String(input) === '/api/v1/auth/csrf') {
+        return jsonResponse(200, { csrfToken: 'csrf-token' });
+      }
+      attempt += 1;
       const parsed = JSON.parse(String(init?.body)) as { submissionId: string; title: string };
+      seenSubmissionIds.push(parsed.submissionId);
+      if (attempt === 1) {
+        return jsonResponse(400, {
+          code: 'BAD_REQUEST',
+          message: 'Request validation failed.',
+          fieldErrors: [{ field: 'title', issues: ['Property "title" failed "minLength" validation.'] }],
+        });
+      }
+      return jsonResponse(201, { id: FINDING_ID });
+    });
+
+    const onNavigate = renderCreateForm(fetchImpl);
+    fireEvent.click(screen.getByRole('checkbox', { name: /Newest capture/ }));
+    fillRequiredText();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+    });
+    const validationAlert = await screen.findByRole('alert');
+    await waitFor(() => expect(document.activeElement).toBe(validationAlert));
+    const titleInput = screen.getByLabelText('Finding title') as HTMLInputElement;
+    expect(titleInput.disabled).toBe(false);
+    fireEvent.change(titleInput, { target: { value: 'Corrected payment failure' } });
+    expect(titleInput.value).toBe('Corrected payment failure');
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
+    });
+    expect(onNavigate).toHaveBeenCalledWith(
+      `/clients/${CLIENT_ID}/projects/${PROJECT_ID}/findings/${FINDING_ID}`,
+    );
+    expect(seenSubmissionIds).toHaveLength(2);
+    expect(seenSubmissionIds[1]).not.toBe(seenSubmissionIds[0]);
+  });
+
+  it('distinguishes FINDING_SUBMISSION_CONFLICT from archived-project 409 with explicit reset and focus independently of a completed form', async () => {
+    const seenSubmissionIds: string[] = [];
+    let mode: 'subConflict' | 'archivedConflict' | 'ok' = 'subConflict';
+
+    const fetchImpl = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      if (String(input) === '/api/v1/auth/csrf') {
+        return jsonResponse(200, { csrfToken: 'csrf-token' });
+      }
+      const parsed = JSON.parse(String(init?.body)) as { submissionId: string };
       seenSubmissionIds.push(parsed.submissionId);
 
       switch (mode) {
-        case 'reject400':
-          return jsonResponse(400, {
-            code: 'BAD_REQUEST',
-            message: 'Request validation failed.',
-            fieldErrors: [{ field: 'title', issues: ['Property "title" failed "minLength" validation.'] }],
-          });
-        case 'ok1':
-          return jsonResponse(201, { id: FINDING_ID });
-        case 'ok2':
-          return jsonResponse(201, { id: '55555555-6666-4777-8888-999999999990' });
         case 'subConflict':
           return jsonResponse(409, {
             code: 'FINDING_SUBMISSION_CONFLICT',
@@ -613,7 +1093,7 @@ describe('P1-06 finding pages and accessible forms', () => {
             code: 'CONFLICT',
             message: 'Request conflicts with current resource state.',
           });
-        case 'ok3':
+        case 'ok':
           return jsonResponse(201, { id: '55555555-6666-4777-8888-999999999991' });
       }
     });
@@ -622,38 +1102,7 @@ describe('P1-06 finding pages and accessible forms', () => {
     fireEvent.click(screen.getByRole('checkbox', { name: /Newest capture/ }));
     fillRequiredText();
 
-    // 1. Confirmed 400 validation rejection leaves fields unlocked for correction.
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
-    });
-    const validationAlert = await screen.findByRole('alert');
-    await waitFor(() => expect(document.activeElement).toBe(validationAlert));
-    const titleInput = screen.getByLabelText('Finding title') as HTMLInputElement;
-    expect(titleInput.disabled).toBe(false);
-    fireEvent.change(titleInput, { target: { value: 'Corrected payment failure' } });
-    expect(titleInput.value).toBe('Corrected payment failure');
-
-    // 2. Corrected save succeeds.
-    mode = 'ok1';
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
-    });
-    expect(onNavigate).toHaveBeenLastCalledWith(
-      `/clients/${CLIENT_ID}/projects/${PROJECT_ID}/findings/${FINDING_ID}`,
-    );
-
-    // 3. An intentional second save with identical content gets a fresh submissionId.
-    mode = 'ok2';
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
-    });
-    expect(onNavigate).toHaveBeenLastCalledWith(
-      `/clients/${CLIENT_ID}/projects/${PROJECT_ID}/findings/55555555-6666-4777-8888-999999999990`,
-    );
-    expect(seenSubmissionIds[2]).not.toBe(seenSubmissionIds[1]);
-
-    // 4. FINDING_SUBMISSION_CONFLICT (409) focuses a distinct conflict message and requires explicit reset before saving as new.
-    mode = 'subConflict';
+    // 1. FINDING_SUBMISSION_CONFLICT (409) focuses a distinct conflict message and requires explicit reset.
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
     });
@@ -666,7 +1115,7 @@ describe('P1-06 finding pages and accessible forms', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Start a new finding submission' }));
     expect((screen.getByRole('button', { name: 'Save finding' }) as HTMLButtonElement).disabled).toBe(false);
 
-    // 5. Archived-project 409 (CONFLICT) shows the archived-project message without the submission-conflict reset button.
+    // 2. Archived-project 409 (CONFLICT) shows the archived-project message without the submission-conflict reset button.
     mode = 'archivedConflict';
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
@@ -676,11 +1125,15 @@ describe('P1-06 finding pages and accessible forms', () => {
     expect(archivedAlert.textContent).toContain('This project is archived and cannot receive new findings.');
     expect(screen.queryByRole('button', { name: 'Start a new finding submission' })).toBeNull();
 
-    mode = 'ok3';
+    // 3. Subsequent save on the unconfirmed form succeeds with a distinct submissionId.
+    mode = 'ok';
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Save finding' }));
     });
-    expect(seenSubmissionIds).toHaveLength(6);
-    expect(new Set(seenSubmissionIds).size).toBe(6);
+    expect(onNavigate).toHaveBeenCalledWith(
+      `/clients/${CLIENT_ID}/projects/${PROJECT_ID}/findings/55555555-6666-4777-8888-999999999991`,
+    );
+    expect(seenSubmissionIds).toHaveLength(3);
+    expect(new Set(seenSubmissionIds).size).toBe(3);
   });
 });
