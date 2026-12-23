@@ -4,6 +4,23 @@ All notable changes to QA Evidence Hub are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-1.0 versions (`0.x.y`) reflect active Phase 1 development on synthetic data only; real client data remains unauthorized until `F03`–`F04` and the section 8 production audit verdict pass in `P1-13`.
 
+## [0.6.2] - 2026-12-23
+
+### Fixed (`P1-06` `AC03` Frontend Follow-Up — Prevent Duplicate Findings After HTTP 408/429 and During Navigation)
+
+- Fixed `CreateFindingForm` (`apps/web/src/components/create-finding-form.tsx`) so HTTP `408` (Request Timeout), HTTP `429` (Too Many Requests), and unexpected non-validation fallback responses retain the original in-memory `submissionId` and exact submitted payload instead of clearing the unresolved save and allowing a later retry to issue a second submission ID (`A, A, B` → `A, A, A`). Form inputs and screenshot selections remain locked, an accessible alert (`#finding-error-summary`) receives focus with explicit manual retry (`Retry saving finding`), zero automatic retry loops run, drafts stay strictly in React memory, and existing CSRF refresh (`403`), expired login (`401`), confirmed `400` field-validation corrections, archived-project `409`, and distinct `409 FINDING_SUBMISSION_CONFLICT` recovery remain intact.
+- Hardened post-`201` navigation in `CreateFindingForm`: once a valid finding `id` is returned, `confirmedFindingPathRef` is set synchronously and `flushSync` commits disabled controls, a disabled `Finding saved` button, and a focused high-contrast status banner (`#finding-saved-summary`, `role="status"`) with a keyboard-accessible `<a href={confirmedFindingPath}>Open saved finding</a>` link before calling `navigateBrowser` inside an isolated `try/catch`. Repeated clicks, `Enter`, direct DOM form submission, stalled navigation, navigation errors, and opening the saved-finding link can never repeat the `POST`; mounting a fresh form still generates a distinct `submissionId` for deliberate identical findings.
+
+### Added
+
+- Red-first web coverage in `apps/web/src/app/findings.spec.tsx` (`16/16` in file, `37/37` web total): separate HTTP `408` and `429` three-request replay tests (`A, A, A`, identical payload & screenshot IDs, locked controls, focused alerts, manual retry, zero storage/console writes), unexpected fallback (`422`) and `403` CSRF-refresh retry retention, synchronous post-`201` navigation guard (including pending/throwing navigation, repeated clicks/Enter/direct submits, keyboard-accessible saved-finding link, and fresh-form identical submission), plus independent `400` validation and `409` conflict-recovery tests.
+- Nginx Playwright E2E coverage in `e2e/finding-management.spec.ts` (`9/9` Playwright specs): preserved the original lost-response test, added separate `408` and `429` three-request replay tests asserting identical `submissionId`/payload across all three requests and `1` finding / `1` `Created` event / `1` link per selected screenshot, and added a deterministic two-barrier delayed detail-page `GET` navigation-guard test with zero timing-dependent sleeps.
+- Audit run [20261223T142804Z-17f3701](./audit/20261223T142804Z-17f3701/README.md); reconciled stale PR `#59` (`c9ca221`, merged `2026-12-18`) status in `.github/docs/project_sheet.md` while keeping the new PR separate, and updated `.github/docs/plugin_integration_map.md`.
+
+### Security
+
+- Kept existing API, database, migrations, storage, and dependency versions unchanged per slice scope. Recorded newly surfaced external dev-only dependency advisory `GHSA-f763-mv98-7rv9` (`mysql2@3.24.4` via `prisma@7.10.1`, patched `>=3.25.0`; unreachable in PostgreSQL-only runtime and pruned from production `runner` images) as open finding `P106-RV-04` pending owner decision in a separate dependency-maintenance change; fresh no-cache 4-image container scans (`api`, `web`, `nginx`, `postgres`), secrets, static SAST/IaC, licenses, and blocking fixtures all passed.
+
 ## [0.6.1] - 2026-12-18
 
 ### Fixed (`P1-06` `AC03` Follow-Up — Prevent Duplicate Findings on Retry)
