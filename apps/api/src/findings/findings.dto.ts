@@ -218,6 +218,14 @@ export class LinkedEvidenceDto {
   @ApiProperty({ format: 'date-time' })
   public submittedAt!: string;
 
+  @ApiProperty({
+    type: String,
+    format: 'date-time',
+    nullable: true,
+    description: 'Deletion timestamp when state is Deleted',
+  })
+  public deletedAt!: string | null;
+
   @ApiProperty({ type: String, nullable: true })
   public mimeType!: string | null;
 

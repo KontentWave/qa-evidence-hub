@@ -16,6 +16,7 @@ Feature: Keep the personal workspace private
       | page               |
       | finding page       |
 
+    @P1-07
     Examples:
       | page               |
       | project report     |

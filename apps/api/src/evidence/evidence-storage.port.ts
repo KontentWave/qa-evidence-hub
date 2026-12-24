@@ -14,6 +14,10 @@ export interface PutOnceOptions {
   readonly signal?: AbortSignal;
 }
 
+export interface LocateOptions {
+  readonly signal?: AbortSignal;
+}
+
 export interface EvidenceStoragePort {
   putOnce(
     storageKey: string,
@@ -23,7 +27,7 @@ export interface EvidenceStoragePort {
     options?: PutOnceOptions,
   ): Promise<StoredFile>;
 
-  locate(storageKey: string): Promise<StoredFile | null>;
+  locate(storageKey: string, options?: LocateOptions): Promise<StoredFile | null>;
 
   read(providerFileId: string): Promise<Readable>;
 

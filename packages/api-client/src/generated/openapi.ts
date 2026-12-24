@@ -279,6 +279,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/evidence/{evidenceId}/deletion-impact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect distinct affected finding, observation and retest counts before deleting Ready evidence */
+        get: operations["getEvidenceDeletionImpact"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/evidence/{evidenceId}/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Confirm deletion of Ready evidence (or retry incomplete DeletionPending cleanup) while preserving findings */
+        post: operations["deleteEvidence"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/evidence/{evidenceId}": {
         parameters: {
             query?: never;
@@ -359,6 +393,23 @@ export interface paths {
         put?: never;
         /** Link existing Ready same-project evidence to a finding idempotently */
         post: operations["addFindingEvidenceLinks"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/clients/{clientId}/projects/{projectId}/report": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Build a consistent project-wide printable report snapshot including all sessions, findings and linked evidence */
+        get: operations["getProjectReport"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -657,6 +708,54 @@ export interface components {
             /** @description Opaque cursor for older evidence items, or null on the final page */
             nextCursor: string | null;
         };
+        EvidenceDeletionImpactDto: {
+            /** Format: uuid */
+            evidenceId: string;
+            /** Format: uuid */
+            projectId: string;
+            /** @enum {string} */
+            state: "Ready" | "DeletionPending" | "Deleted";
+            /** @description Evidence title/caption before deletion; null once Deleted */
+            title: string | null;
+            affectedFindingCount: number;
+            /** @description Zero in S1 (observations are deferred to S2) */
+            affectedObservationCount: number;
+            /** @description Zero in S1 (retests are deferred to S2) */
+            affectedRetestCount: number;
+            /** @description True when Ready (initial delete) or DeletionPending (retry incomplete deletion) */
+            canDelete: boolean;
+            /** Format: date-time */
+            deletedAt: string | null;
+        };
+        DeleteEvidenceDto: {
+            /**
+             * Format: uuid
+             * @description Expected parent project ID for the evidence item being deleted
+             */
+            projectId: string;
+            /** @description Distinct affected finding count shown before confirmation (required when deleting Ready evidence; optional when retrying DeletionPending) */
+            expectedFindingCount?: number;
+            /** @description Distinct affected observation count shown before confirmation (0 in S1; required for Ready evidence) */
+            expectedObservationCount?: number;
+            /** @description Distinct affected retest count shown before confirmation (0 in S1; required for Ready evidence) */
+            expectedRetestCount?: number;
+        };
+        DeleteEvidenceResponseDto: {
+            /** Format: uuid */
+            operationId: string | null;
+            /** Format: uuid */
+            evidenceId: string;
+            /** Format: uuid */
+            projectId: string;
+            /** @enum {string} */
+            state: "DeletionPending" | "Deleted";
+            quotaReleased: boolean;
+            /** Format: date-time */
+            deletedAt: string | null;
+            affectedFindingCount: number;
+            affectedObservationCount: number;
+            affectedRetestCount: number;
+        };
         CreateFindingDto: {
             /**
              * Format: uuid
@@ -707,6 +806,11 @@ export interface components {
             sessionPurpose: string | null;
             /** Format: date-time */
             submittedAt: string;
+            /**
+             * Format: date-time
+             * @description Deletion timestamp when state is Deleted
+             */
+            deletedAt: string | null;
             mimeType: string | null;
             pixelWidth: number | null;
             pixelHeight: number | null;
@@ -787,6 +891,156 @@ export interface components {
         AddFindingEvidenceLinksDto: {
             /** @description Distinct Ready evidence IDs from the same project; already-linked IDs are no-ops */
             evidenceIds: string[];
+        };
+        ReportScopeDto: {
+            /** @enum {string} */
+            type: "project";
+            label: string;
+            includesUnlinkedEvidence: boolean;
+        };
+        ReportEnvironmentDto: {
+            applicationName: string;
+            applicationVersion: string;
+            nodeEnv: string;
+        };
+        ReportClientDto: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            notes: string | null;
+        };
+        ReportProjectDto: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            clientId: string;
+            name: string;
+            /** @enum {string} */
+            status: "Active" | "Archived";
+            description: string | null;
+            testingContext: string | null;
+            instructions: string | null;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        ReportSessionDto: {
+            /** Format: uuid */
+            id: string;
+            purpose: string;
+            environment: string | null;
+            device: string | null;
+            os: string | null;
+            browser: string | null;
+            buildVersion: string | null;
+            notes: string | null;
+            /** Format: date-time */
+            startedAt: string;
+            /** Format: date-time */
+            createdAt: string;
+        };
+        ReportCountsBySeverityDto: {
+            Critical: number;
+            High: number;
+            Medium: number;
+            Low: number;
+        };
+        ReportCountsByStatusDto: {
+            Open: number;
+            "Awaiting Retest": number;
+            "Verified Fixed": number;
+            Rejected: number;
+        };
+        ReportSummaryDto: {
+            totalFindings: number;
+            totalSessions: number;
+            linkedEvidenceLinkCount: number;
+            distinctLinkedEvidenceCount: number;
+            countsBySeverity: components["schemas"]["ReportCountsBySeverityDto"];
+            countsByStatus: components["schemas"]["ReportCountsByStatusDto"];
+        };
+        ReportOriginContextDto: {
+            environment: string | null;
+            device: string | null;
+            os: string | null;
+            browser: string | null;
+            buildVersion: string | null;
+        };
+        ReportLinkedEvidenceDto: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            kind: "Screenshot" | "Image" | "Text" | "URL" | "File";
+            /** @enum {string} */
+            state: "Pending" | "Ready" | "Failed" | "DeletionPending" | "Deleted";
+            /** @enum {string} */
+            availability: "ready" | "unavailable" | "deletion_pending" | "deleted";
+            /** @description Explicit warning when the evidence file is unavailable, deletion pending, or deleted */
+            warningMessage: string | null;
+            caption: string | null;
+            description: string | null;
+            sanitizedUrl: string | null;
+            /** Format: uuid */
+            sessionId: string | null;
+            sessionPurpose: string | null;
+            /** Format: date-time */
+            submittedAt: string | null;
+            /** Format: date-time */
+            capturedAt: string | null;
+            /** Format: date-time */
+            deletedAt: string | null;
+            mimeType: string | null;
+            pixelWidth: number | null;
+            pixelHeight: number | null;
+            /** @description Same-origin authenticated content endpoint only when Ready and available */
+            contentPath: string | null;
+        };
+        ReportFindingEvidenceLinkDto: {
+            /** Format: uuid */
+            linkId: string;
+            /** Format: date-time */
+            linkedAt: string;
+            evidence: components["schemas"]["ReportLinkedEvidenceDto"];
+        };
+        ReportFindingDto: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            projectId: string;
+            /** Format: uuid */
+            originSessionId: string;
+            originSessionPurpose: string;
+            /** Format: date-time */
+            originSessionStartedAt: string;
+            title: string;
+            description: string;
+            /** @enum {string} */
+            severity: "Critical" | "High" | "Medium" | "Low";
+            /** @enum {string} */
+            status: "Open" | "Awaiting Retest" | "Verified Fixed" | "Rejected";
+            steps: string;
+            expectedResult: string;
+            actualResult: string;
+            originContext: components["schemas"]["ReportOriginContextDto"];
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            updatedAt: string;
+            evidenceLinks: components["schemas"]["ReportFindingEvidenceLinkDto"][];
+        };
+        ProjectReportDto: {
+            /** Format: date-time */
+            generatedAt: string;
+            ownerTimezone: string;
+            scope: components["schemas"]["ReportScopeDto"];
+            environment: components["schemas"]["ReportEnvironmentDto"];
+            snapshotNote: string;
+            client: components["schemas"]["ReportClientDto"];
+            project: components["schemas"]["ReportProjectDto"];
+            sessions: components["schemas"]["ReportSessionDto"][];
+            summary: components["schemas"]["ReportSummaryDto"];
+            findings: components["schemas"]["ReportFindingDto"][];
         };
     };
     responses: never;
@@ -1674,6 +1928,120 @@ export interface operations {
             };
         };
     };
+    getEvidenceDeletionImpact: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                evidenceId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deletion impact preview */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvidenceDeletionImpactDto"];
+                };
+            };
+            /** @description Invalid evidence ID */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication is required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Evidence item was not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unfinished upload must use the discard action instead */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteEvidence: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Session-bound anti-CSRF token */
+                "X-CSRF-Token": string;
+            };
+            path: {
+                evidenceId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeleteEvidenceDto"];
+            };
+        };
+        responses: {
+            /** @description Evidence entered DeletionPending or settled to a minimal Deleted tombstone */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteEvidenceResponseDto"];
+                };
+            };
+            /** @description Invalid evidence ID or confirmation payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication is required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Missing or invalid Origin or X-CSRF-Token */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Evidence item was not found in the specified project */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Impact changed before confirmation (DELETION_IMPACT_CHANGED) or evidence is unfinished */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getEvidence: {
         parameters: {
             query?: never;
@@ -1974,6 +2342,50 @@ export interface operations {
             };
             /** @description Project is archived and read-only */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getProjectReport: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                clientId: string;
+                projectId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Consistent project report snapshot */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectReportDto"];
+                };
+            };
+            /** @description Invalid client ID, project ID, or undeclared query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication is required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Client or project was not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

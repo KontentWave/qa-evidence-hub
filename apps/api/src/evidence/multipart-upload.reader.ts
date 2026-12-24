@@ -133,6 +133,37 @@ export class TempUploadManager {
     return removed;
   }
 
+  public async removeForOperation(operationId: string): Promise<boolean> {
+    await this.ensurePrivateDir();
+    const targetOpLower = operationId.toLowerCase();
+    const entries = await fsPromises.readdir(this.tempDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile()) {
+        continue;
+      }
+      const match = STAGED_OPERATION_TEMP_FILE_REGEX.exec(entry.name);
+      if (!match || match[1]!.toLowerCase() !== targetOpLower) {
+        continue;
+      }
+      const target = path.resolve(this.tempDir, entry.name);
+      if (this.activeFilePaths.has(target)) {
+        return false;
+      }
+      await fsPromises.rm(target, { force: true });
+    }
+    const remaining = await fsPromises.readdir(this.tempDir, { withFileTypes: true });
+    for (const entry of remaining) {
+      if (!entry.isFile()) {
+        continue;
+      }
+      const match = STAGED_OPERATION_TEMP_FILE_REGEX.exec(entry.name);
+      if (match && match[1]!.toLowerCase() === targetOpLower) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   public tryIncrementActiveBytes(delta: number): boolean {
     if (this.activeBytes + delta > this.maxTotalTempBytes) {
       return false;

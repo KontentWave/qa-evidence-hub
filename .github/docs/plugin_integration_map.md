@@ -4,11 +4,11 @@
 
 | Field | Value |
 | --- | --- |
-| Last updated | 2026-12-23T15:28 CET (+01:00) |
-| Baseline | `17f3701` (`fix/p1-06-frontend-retry-navigation` atop `c9ca221`) |
-| Inspection scope | `apps/api/src/**` modules, controllers, services, `common/http-exception.filter.ts`, `config/env.validation.ts`; `apps/api/prisma/schema.prisma` and migration index/trigger names through `20261218000000_finding_submission_idempotency`; `apps/web/src/components/{create-finding-form,evidence-picker}.tsx`; `apps/web/src/lib/{api,browser-csrf}.ts`; `packages/api-client/src/**`; `infra/nginx/default.conf`; `scripts/reconcile-evidence.ts` imports |
+| Last updated | 2026-12-24T15:43 CET (+01:00) |
+| Baseline | `2243a86` (`feat/p1-07-project-report-evidence-deletion` atop `4709c24`) |
+| Inspection scope | `apps/api/src/**` modules, controllers, services (including `reports/` and `evidence/` Ready deletion & `locate` `AbortSignal`), `common/http-exception.filter.ts`, `config/env.validation.ts`; `apps/api/prisma/schema.prisma` and migration index/trigger names through `20261224000000_ready_evidence_deletion`; `apps/web/app/clients/[clientId]/projects/[projectId]/report/page.tsx`; `apps/web/src/components/{create-finding-form,evidence-picker,delete-evidence-dialog,report-evidence-image,report-print-controls,evidence-list}.tsx`; `apps/web/src/lib/{api,browser-csrf}.ts`; `packages/api-client/src/**`; `infra/nginx/default.conf`; `scripts/reconcile-evidence.ts` imports |
 | Method | Direct source reads and local automated verification |
-| Evidence level | **Inspected source + executed local tests** (Vitest, Cucumber.js, disposable PostgreSQL 19, fake storage, Nginx/Playwright; see audit `20261223T142804Z-17f3701`). Hosted (VPS/R2/live SMS) behavior is **unverified**. |
+| Evidence level | **Inspected source + executed local tests** (Vitest, Cucumber.js, disposable PostgreSQL 19, fake storage, Nginx/Playwright, `500`/`2,000` benchmark; see audit `20261224T144321Z-2243a86`). Hosted (VPS/R2/live SMS) behavior is **unverified**. |
 
 Related ADRs: [001 Next/Nest/Postgres/VPS](./adr/001-next-nest-postgres-vps.md), [004 Private R2 evidence storage](./adr/004-private-r2-evidence-storage.md), [015 Phase 1 delivery profile](./adr/015-phase1-delivery-profile.md).
 
@@ -38,12 +38,13 @@ browser ──HTTPS──> nginx ──/api/v1/*──> api:3001 (NestJS) ──
 | `SessionsModule` | `SessionsService` | same | `PrismaService` |
 | `EvidenceModule.register(env, options)` | `API_ENV` (re-provided), `EVIDENCE_MODULE_OPTIONS`, `EvidenceValidator` (factory), `TempUploadManager` (factory), **`EVIDENCE_STORAGE_PORT`** (factory), `EvidenceService` | `EvidenceService`, `EVIDENCE_STORAGE_PORT` | `PrismaService`, env |
 | `FindingsModule` | `FindingsService` | same | `PrismaService` |
+| `ReportsModule.register(env, options)` | `ReportBuilderService` | same | `PrismaService`, `EvidenceModule` (`EVIDENCE_STORAGE_PORT`), `API_ENV` |
 
-Sources: [auth.module.ts](../../apps/api/src/auth/auth.module.ts), [evidence.module.ts](../../apps/api/src/evidence/evidence.module.ts), [prisma.module.ts](../../apps/api/src/prisma/prisma.module.ts). `API_ENV` is a `Symbol` declared in [env.validation.ts](../../apps/api/src/config/env.validation.ts).
+Sources: [auth.module.ts](../../apps/api/src/auth/auth.module.ts), [evidence.module.ts](../../apps/api/src/evidence/evidence.module.ts), [prisma.module.ts](../../apps/api/src/prisma/prisma.module.ts), [reports.module.ts](../../apps/api/src/reports/reports.module.ts). `API_ENV` is a `Symbol` declared in [env.validation.ts](../../apps/api/src/config/env.validation.ts).
 
 **Storage provider selection:** if `EVIDENCE_STORAGE_PROVIDER === 'fake'`, the factory returns `FakeEvidenceStorageAdapter({ storageDir: EVIDENCE_FAKE_STORAGE_DIR })`. Otherwise it returns `R2EvidenceStorageAdapter` built from `env.r2Config`. Validation defaults the provider to `r2` in production.
 
-**Feature services never call each other through DI.** Each one talks directly to `PrismaService`. The only shared code is type imports (`AuthenticatedActor`) and DTO classes (see §7).
+**Feature services never call each other through DI.** Each one talks directly to `PrismaService`; `ReportBuilderService` additionally injects `EVIDENCE_STORAGE_PORT` (exported by `EvidenceModule`) for read-only out-of-transaction object availability checks. The only other shared code is type imports (`AuthenticatedActor`) and DTO classes (see §7).
 
 ## 3. Routes and the global guard
 
@@ -62,10 +63,11 @@ Every route sits under `/api/v1`. The global `AuthAndCsrfGuard` ([auth.guard.ts]
 | `clients` | `POST /`, `GET /`, `GET :clientId` | session + CSRF |
 | `clients/:clientId/projects` | `POST /`, `GET /`, `GET :projectId` | session + CSRF |
 | `projects/:projectId/sessions` | `POST /`, `GET /`, `GET :sessionId` | session + CSRF |
-| evidence (root) | `POST evidence`, `POST evidence/operations/:operationId/retry`, `POST evidence/operations/:operationId/discard`, `GET projects/:projectId/evidence`, `GET evidence/:evidenceId`, `GET evidence/:evidenceId/content` | session + CSRF |
+| evidence (root) | `POST evidence`, `POST evidence/operations/:operationId/retry`, `POST evidence/operations/:operationId/discard`, `GET projects/:projectId/evidence`, `GET evidence/:evidenceId`, `GET evidence/:evidenceId/content`, `GET evidence/:evidenceId/deletion-impact`, `POST evidence/:evidenceId/delete` | session + CSRF |
 | `projects/:projectId/findings` | `POST /`, `GET /`, `GET :findingId`, `POST :findingId/evidence-links` | session + CSRF |
+| `clients/:clientId/projects/:projectId/report` | `GET /` | session + CSRF |
 
-Modules listed in the coverage gate but **not present** at baseline: `observations`, `retests`, `reports`.
+Modules listed in the coverage gate but **not present** at baseline: `observations`, `retests`.
 
 ## 4. Synchronous and background work
 
@@ -73,24 +75,24 @@ There's no queue or message broker. All work runs in the request or inside the A
 
 - `EvidenceService.onModuleInit` runs startup cleanup of staged uploads when `runStartupCleanup` is on (default true). Upload leases are renewed by a `setInterval` heartbeat that runs while an upload is active (`EVIDENCE_LEASE_*`). See [evidence.service.ts](../../apps/api/src/evidence/evidence.service.ts).
 - An operator runs reconciliation out of process with [reconcile-evidence.ts](../../scripts/reconcile-evidence.ts). It loads the **compiled** `PrismaService` and `EvidenceService` from `dist` and calls `EvidenceService.reconcileUnresolvedOperations`. Procedure: [runbook.md](./runbook.md) "Operator Upload Reconciliation".
-- Concurrency control uses PostgreSQL row and advisory locks. Login locks `owners WHERE singleton_key = true FOR UPDATE`. Upload reservation locks the owner row `FOR UPDATE` before quota and active-upload counts. `FindingsService.createFinding` acquires transaction-scoped `pg_advisory_xact_lock(hashtextextended(ownerId:submissionId, 0))` to serialize concurrent finding-creation replays per `(created_by, submission_id)` without blocking unrelated owner uploads, locks the active project, origin session, and sorted Ready evidence `FOR SHARE`, and loads the returned `FindingDetailDto` inside the same transaction via `tx.finding.findFirst` so a detail-read failure rolls back the entire creation.
+- Concurrency control uses PostgreSQL row, snapshot, and advisory locks. Login locks `owners WHERE singleton_key = true FOR UPDATE`. Upload reservation locks the owner row `FOR UPDATE` before quota and active-upload counts. `FindingsService.createFinding` acquires transaction-scoped `pg_advisory_xact_lock(hashtextextended(ownerId:submissionId, 0))` to serialize concurrent finding-creation replays per `(created_by, submission_id)` without blocking unrelated owner uploads, locks the active project, origin session, and sorted Ready evidence `FOR SHARE`, and loads the returned `FindingDetailDto` inside the same transaction via `tx.finding.findFirst` so a detail-read failure rolls back the entire creation. `EvidenceService.deleteEvidence` locks the `evidence` row `FOR UPDATE` (serializing against `evidence_links` inserts that lock `evidence FOR SHARE`), rechecks ownership, project, state, and distinct impact counts before entering `DeletionPending` (returning `409 DELETION_IMPACT_CHANGED` if counts drifted), and performs provider deletion and absence confirmation outside PostgreSQL transactions across both `storageKey` and `provider_file_id`. `ReportBuilderService.buildProjectReport` reads client, project, sessions, findings, and linked evidence inside one `REPEATABLE READ READ ONLY` transaction and then probes storage object availability strictly outside the transaction using `EvidenceStoragePort.locate(storageKey, { signal })` bounded by a `1.5 s` per-item timeout and a `2.5 s` total budget.
 
 ## 5. Shared tables and constraints
 
-Migrations: `20261118000000_baseline`, `20261121000000_owner_and_auth_sessions`, `20261123000000_engagement_context`, `20261129000000_evidence_and_upload_operations`, `20261215000000_findings_and_evidence_links`, `20261218000000_finding_submission_idempotency`. If you add one, update the migration and table lists in the tests named in the repository memory and checked by CI.
+Migrations: `20261118000000_baseline`, `20261121000000_owner_and_auth_sessions`, `20261123000000_engagement_context`, `20261129000000_evidence_and_upload_operations`, `20261215000000_findings_and_evidence_links`, `20261218000000_finding_submission_idempotency`, `20261224000000_ready_evidence_deletion`. If you add one, update the migration and table lists in the tests named in the repository memory and checked by CI.
 
 | Table | Written by | Also read by | Key FKs / constraints |
 | --- | --- | --- | --- |
 | `owners` | provisioning CLI, auth | evidence (lock), all FKs | singleton unique index, `login_identifier` unique (+lower) |
 | `auth_sessions` | auth | guard | FK owner `CASCADE`; `token_digest` unique |
-| `clients` | clients | projects, sessions, evidence, findings | — |
-| `projects` | projects | sessions, evidence, findings (`status` checked before writes) | FK client `RESTRICT` |
-| `test_sessions` | sessions | evidence, findings | unique `(project_id, id)` |
-| `evidence` | evidence | findings (raw SQL) | composite FK `(project_id, session_id)` → session; unique `(project_id, id)`; partial unique `storage_key` |
-| `evidence_upload_operations` / `_attempts` | evidence | reconcile script | immutability trigger; unique `evidence_id`, `storage_key`; attempts unique `(operation_id, generation)` |
-| `findings` | findings | — | composite FK `(project_id, origin_session_id)`; unique `(project_id, id)`; unique `(created_by, submission_id)`; paired SHA-256 `submission_fingerprint` check; origin + submission immutability trigger |
+| `clients` | clients | projects, sessions, evidence, findings, reports | — |
+| `projects` | projects | sessions, evidence, findings, reports (`status` checked before writes) | FK client `RESTRICT` |
+| `test_sessions` | sessions | evidence, findings, reports | unique `(project_id, id)` |
+| `evidence` | evidence | findings (raw SQL), reports | composite FK `(project_id, session_id)` → session; unique `(project_id, id)`; partial unique `storage_key`; `20261224000000` permits controlled `Ready -> DeletionPending -> Deleted` transitions while enforcing minimal `Deleted` tombstones |
+| `evidence_upload_operations` / `_attempts` | evidence | reconcile script | immutability trigger (`20261224000000` allows one-way `Completed -> DeletionPending -> Deleted` for Ready deletion); unique `evidence_id`, `storage_key`; attempts unique `(operation_id, generation)` |
+| `findings` | findings | reports | composite FK `(project_id, origin_session_id)`; unique `(project_id, id)`; unique `(created_by, submission_id)`; paired SHA-256 `submission_fingerprint` check; origin + submission immutability trigger |
 | `finding_events` | findings | — | append-only trigger; one `created` event per finding |
-| `evidence_links` | findings (raw SQL `INSERT`) | findings | composite FKs `(project_id, evidence_id)` and `(project_id, finding_id)`; unique `(finding_id, evidence_id)`; **insert trigger requires the evidence to be Ready**; immutable trigger |
+| `evidence_links` | findings (raw SQL `INSERT`) | findings, evidence (impact counts), reports | composite FKs `(project_id, evidence_id)` and `(project_id, finding_id)`; unique `(finding_id, evidence_id)`; **insert trigger requires the evidence to be Ready** (`FOR SHARE`); immutable trigger |
 
 Every FK except `auth_sessions.owner` uses `onDelete: Restrict`. The composite `(project_id, …)` FKs are what stop cross-project linking at the database level.
 
@@ -111,8 +113,9 @@ Web: `INTERNAL_API_BASE_URL`. It's required in production and must be a bare htt
 - **OpenAPI → client:** [openapi.json](../../apps/api/openapi.json) feeds `openapi-typescript`, which generates `packages/api-client/src/generated/openapi.ts`, used through `openapi-fetch`. `pnpm --filter @qa-evidence-hub/api-client check` fails when the generated client drifts from the spec.
 - **Web SSR:** [api.ts](../../apps/web/src/lib/api.ts) calls `INTERNAL_API_BASE_URL` with typed `client.GET('/api/v1/...')`. It forwards only `qaeh_session` as the `cookie` header. These are safe reads over internal HTTP.
 - **Browser mutations** go same-origin through nginx. [browser-csrf.ts](../../apps/web/src/lib/browser-csrf.ts) fetches `/api/v1/auth/csrf` (`credentials: 'same-origin'`), then sends the result as `x-csrf-token`. Finding creation (`POST /api/v1/projects/:projectId/findings`) requires client-generated `CreateFindingDto.submissionId` (UUID, distinct from server-generated `finding.id`). `CreateFindingForm` ([create-finding-form.tsx](../../apps/web/src/components/create-finding-form.tsx)) retains `submissionId` and the submitted field/screenshot snapshot in React memory across HTTP `408`, HTTP `429`, network failures, `5xx` responses, unreadable `201` bodies, `403` CSRF refreshes, and unexpected non-validation retry responses (locking inputs against silent edits while unconfirmed and requiring explicit manual retry without automatic loops; reloading clears unsaved drafts because browser storage and logs are never used). On a valid `201`, `CreateFindingForm` marks the save confirmed synchronously (`confirmedFindingPathRef` + `flushSync`) before starting navigation, keeps the submit handler and all controls locked for that form instance's lifetime even if navigation stalls or fails, and focuses `#finding-saved-summary` with a keyboard-accessible `GET` link (`Open saved finding`) that never repeats the `POST`; `HttpExceptionFilter` ([http-exception.filter.ts](../../apps/api/src/common/http-exception.filter.ts)) preserves `FindingSubmissionConflictException` as `409 { code: 'FINDING_SUBMISSION_CONFLICT', ... }` distinct from archived-project `409 { code: 'CONFLICT', ... }`.
-- **Storage port** ([evidence-storage.port.ts](../../apps/api/src/evidence/evidence-storage.port.ts)): `putOnce(storageKey, stream, mimeType, checksum, {byteSize, signal}) → StoredFile`, `locate(storageKey)`, `read(providerFileId)`, `delete(providerFileId)`. Storage keys look like `evidence/<operationId>`. R2 error mapping is described in ADR 004 and the adapter spec.
-- **Shared DTOs across modules:** `EmptyQueryDto` (from `health`) is used by auth, clients, projects, sessions, evidence and findings. `ProjectIdParamDto` (from `sessions`) is used by evidence and findings. `ClientIdParamDto` (from `clients`) is used by projects.
+- **Storage port** ([evidence-storage.port.ts](../../apps/api/src/evidence/evidence-storage.port.ts)): `putOnce(storageKey, stream, mimeType, checksum, {byteSize, signal}) → StoredFile`, `locate(storageKey, options?: { signal?: AbortSignal })`, `read(providerFileId)`, `delete(providerFileId)`. Storage keys look like `evidence/<operationId>`. R2 error mapping is described in ADR 004 and the adapter spec.
+- **Report & Ready deletion contracts:** `GET /api/v1/clients/:clientId/projects/:projectId/report` returns canonical Phase 1 severity/status counts (`Open`, `Awaiting Retest`, `Verified Fixed`, `Rejected`), full project sessions/findings, and linked evidence availability (`available`, `unavailable`, `deletion_pending`, `deleted`) without exposing provider internals. `GET /api/v1/evidence/:evidenceId/deletion-impact` returns distinct finding/observation/retest counts and `canDelete`; `POST /api/v1/evidence/:evidenceId/delete` requires confirmed counts and returns `409 { code: 'DELETION_IMPACT_CHANGED', ... }` (preserved by `HttpExceptionFilter`) if counts changed under lock.
+- **Shared DTOs across modules:** `EmptyQueryDto` (from `health`) is used by auth, clients, projects, sessions, evidence, findings, and reports. `ProjectIdParamDto` (from `sessions`) is used by evidence and findings. `ClientIdParamDto` (from `clients`) is used by projects.
 
 ## 8. External dependencies
 
@@ -129,3 +132,5 @@ Web: `INTERNAL_API_BASE_URL`. It's required in production and must be a bare htt
 5. **DTO coupling across modules.** Controllers import parameter and query DTOs from sibling modules (§7). Moving or renaming those DTOs changes validation in several modules.
 6. **`API_ENV` is provided twice.** Both `PrismaModule` and `EvidenceModule` provide it with the same `env` object. That's harmless today, but it diverges if either module is ever registered with a different env.
 7. **HTTPS enforcement depends on `APP_ORIGIN` plus trust proxy.** An incorrect `TRUST_PROXY` setting can block valid traffic or treat a public proxy as an internal SSR peer.
+8. **Ready evidence deletion serialization depends on the `evidence_links` trigger.** `EvidenceService.deleteEvidence` locks `evidence FOR UPDATE` while `evidence_links` inserts acquire `FOR SHARE` on `evidence` inside the DB trigger; modifying or removing that trigger breaks concurrent-link serialization and stale-impact detection (`409 DELETION_IMPACT_CHANGED`).
+9. **ReportsModule reads across domain tables and probes `EVIDENCE_STORAGE_PORT`.** Schema changes to `clients`, `projects`, `test_sessions`, `findings`, `evidence_links`, or `evidence` affect `ReportBuilderService`'s repeatable-read snapshot queries directly.

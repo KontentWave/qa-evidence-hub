@@ -932,6 +932,116 @@
         ]
       }
     },
+    "/api/v1/evidence/{evidenceId}/deletion-impact": {
+      "get": {
+        "operationId": "getEvidenceDeletionImpact",
+        "parameters": [
+          {
+            "name": "evidenceId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deletion impact preview",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvidenceDeletionImpactDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid evidence ID"
+          },
+          "401": {
+            "description": "Authentication is required"
+          },
+          "404": {
+            "description": "Evidence item was not found"
+          },
+          "409": {
+            "description": "Unfinished upload must use the discard action instead"
+          }
+        },
+        "summary": "Inspect distinct affected finding, observation and retest counts before deleting Ready evidence",
+        "tags": [
+          "evidence"
+        ]
+      }
+    },
+    "/api/v1/evidence/{evidenceId}/delete": {
+      "post": {
+        "operationId": "deleteEvidence",
+        "parameters": [
+          {
+            "name": "evidenceId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Session-bound anti-CSRF token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeleteEvidenceDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Evidence entered DeletionPending or settled to a minimal Deleted tombstone",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteEvidenceResponseDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid evidence ID or confirmation payload"
+          },
+          "401": {
+            "description": "Authentication is required"
+          },
+          "403": {
+            "description": "Missing or invalid Origin or X-CSRF-Token"
+          },
+          "404": {
+            "description": "Evidence item was not found in the specified project"
+          },
+          "409": {
+            "description": "Impact changed before confirmation (DELETION_IMPACT_CHANGED) or evidence is unfinished"
+          }
+        },
+        "summary": "Confirm deletion of Ready evidence (or retry incomplete DeletionPending cleanup) while preserving findings",
+        "tags": [
+          "evidence"
+        ]
+      }
+    },
     "/api/v1/evidence/{evidenceId}": {
       "get": {
         "operationId": "getEvidence",
@@ -1271,6 +1381,56 @@
         "summary": "Link existing Ready same-project evidence to a finding idempotently",
         "tags": [
           "findings"
+        ]
+      }
+    },
+    "/api/v1/clients/{clientId}/projects/{projectId}/report": {
+      "get": {
+        "operationId": "getProjectReport",
+        "parameters": [
+          {
+            "name": "clientId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "name": "projectId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Consistent project report snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectReportDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid client ID, project ID, or undeclared query parameter"
+          },
+          "401": {
+            "description": "Authentication is required"
+          },
+          "404": {
+            "description": "Client or project was not found"
+          }
+        },
+        "summary": "Build a consistent project-wide printable report snapshot including all sessions, findings and linked evidence",
+        "tags": [
+          "reports"
         ]
       }
     }
@@ -2064,6 +2224,150 @@
           "nextCursor"
         ]
       },
+      "EvidenceDeletionImpactDto": {
+        "type": "object",
+        "properties": {
+          "evidenceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "projectId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "Ready",
+              "DeletionPending",
+              "Deleted"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "nullable": true,
+            "description": "Evidence title/caption before deletion; null once Deleted"
+          },
+          "affectedFindingCount": {
+            "type": "number",
+            "minimum": 0
+          },
+          "affectedObservationCount": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Zero in S1 (observations are deferred to S2)"
+          },
+          "affectedRetestCount": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Zero in S1 (retests are deferred to S2)"
+          },
+          "canDelete": {
+            "type": "boolean",
+            "description": "True when Ready (initial delete) or DeletionPending (retry incomplete deletion)"
+          },
+          "deletedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          }
+        },
+        "required": [
+          "evidenceId",
+          "projectId",
+          "state",
+          "title",
+          "affectedFindingCount",
+          "affectedObservationCount",
+          "affectedRetestCount",
+          "canDelete",
+          "deletedAt"
+        ]
+      },
+      "DeleteEvidenceDto": {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Expected parent project ID for the evidence item being deleted"
+          },
+          "expectedFindingCount": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Distinct affected finding count shown before confirmation (required when deleting Ready evidence; optional when retrying DeletionPending)"
+          },
+          "expectedObservationCount": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Distinct affected observation count shown before confirmation (0 in S1; required for Ready evidence)"
+          },
+          "expectedRetestCount": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Distinct affected retest count shown before confirmation (0 in S1; required for Ready evidence)"
+          }
+        },
+        "required": [
+          "projectId"
+        ]
+      },
+      "DeleteEvidenceResponseDto": {
+        "type": "object",
+        "properties": {
+          "operationId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "evidenceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "projectId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "DeletionPending",
+              "Deleted"
+            ]
+          },
+          "quotaReleased": {
+            "type": "boolean"
+          },
+          "deletedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "affectedFindingCount": {
+            "type": "number",
+            "minimum": 0
+          },
+          "affectedObservationCount": {
+            "type": "number",
+            "minimum": 0
+          },
+          "affectedRetestCount": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "operationId",
+          "evidenceId",
+          "projectId",
+          "state",
+          "quotaReleased",
+          "deletedAt",
+          "affectedFindingCount",
+          "affectedObservationCount",
+          "affectedRetestCount"
+        ]
+      },
       "CreateFindingDto": {
         "type": "object",
         "properties": {
@@ -2234,6 +2538,12 @@
             "type": "string",
             "format": "date-time"
           },
+          "deletedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "Deletion timestamp when state is Deleted"
+          },
           "mimeType": {
             "type": "string",
             "nullable": true
@@ -2260,6 +2570,7 @@
           "sessionId",
           "sessionPurpose",
           "submittedAt",
+          "deletedAt",
           "mimeType",
           "pixelWidth",
           "pixelHeight",
@@ -2520,6 +2831,581 @@
         },
         "required": [
           "evidenceIds"
+        ]
+      },
+      "ReportScopeDto": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "project"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "includesUnlinkedEvidence": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "type",
+          "label",
+          "includesUnlinkedEvidence"
+        ]
+      },
+      "ReportEnvironmentDto": {
+        "type": "object",
+        "properties": {
+          "applicationName": {
+            "type": "string"
+          },
+          "applicationVersion": {
+            "type": "string"
+          },
+          "nodeEnv": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "applicationName",
+          "applicationVersion",
+          "nodeEnv"
+        ]
+      },
+      "ReportClientDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "notes": {
+            "type": "string",
+            "nullable": true
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "notes"
+        ]
+      },
+      "ReportProjectDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "clientId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "Active",
+              "Archived"
+            ]
+          },
+          "description": {
+            "type": "string",
+            "nullable": true
+          },
+          "testingContext": {
+            "type": "string",
+            "nullable": true
+          },
+          "instructions": {
+            "type": "string",
+            "nullable": true
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "clientId",
+          "name",
+          "status",
+          "description",
+          "testingContext",
+          "instructions",
+          "createdAt",
+          "updatedAt"
+        ]
+      },
+      "ReportSessionDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "purpose": {
+            "type": "string"
+          },
+          "environment": {
+            "type": "string",
+            "nullable": true
+          },
+          "device": {
+            "type": "string",
+            "nullable": true
+          },
+          "os": {
+            "type": "string",
+            "nullable": true
+          },
+          "browser": {
+            "type": "string",
+            "nullable": true
+          },
+          "buildVersion": {
+            "type": "string",
+            "nullable": true
+          },
+          "notes": {
+            "type": "string",
+            "nullable": true
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "purpose",
+          "environment",
+          "device",
+          "os",
+          "browser",
+          "buildVersion",
+          "notes",
+          "startedAt",
+          "createdAt"
+        ]
+      },
+      "ReportCountsBySeverityDto": {
+        "type": "object",
+        "properties": {
+          "Critical": {
+            "type": "number",
+            "minimum": 0
+          },
+          "High": {
+            "type": "number",
+            "minimum": 0
+          },
+          "Medium": {
+            "type": "number",
+            "minimum": 0
+          },
+          "Low": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "Critical",
+          "High",
+          "Medium",
+          "Low"
+        ]
+      },
+      "ReportCountsByStatusDto": {
+        "type": "object",
+        "properties": {
+          "Open": {
+            "type": "number",
+            "minimum": 0
+          },
+          "Awaiting Retest": {
+            "type": "number",
+            "minimum": 0
+          },
+          "Verified Fixed": {
+            "type": "number",
+            "minimum": 0
+          },
+          "Rejected": {
+            "type": "number",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "Open",
+          "Awaiting Retest",
+          "Verified Fixed",
+          "Rejected"
+        ]
+      },
+      "ReportSummaryDto": {
+        "type": "object",
+        "properties": {
+          "totalFindings": {
+            "type": "number",
+            "minimum": 0
+          },
+          "totalSessions": {
+            "type": "number",
+            "minimum": 0
+          },
+          "linkedEvidenceLinkCount": {
+            "type": "number",
+            "minimum": 0
+          },
+          "distinctLinkedEvidenceCount": {
+            "type": "number",
+            "minimum": 0
+          },
+          "countsBySeverity": {
+            "$ref": "#/components/schemas/ReportCountsBySeverityDto"
+          },
+          "countsByStatus": {
+            "$ref": "#/components/schemas/ReportCountsByStatusDto"
+          }
+        },
+        "required": [
+          "totalFindings",
+          "totalSessions",
+          "linkedEvidenceLinkCount",
+          "distinctLinkedEvidenceCount",
+          "countsBySeverity",
+          "countsByStatus"
+        ]
+      },
+      "ReportOriginContextDto": {
+        "type": "object",
+        "properties": {
+          "environment": {
+            "type": "string",
+            "nullable": true
+          },
+          "device": {
+            "type": "string",
+            "nullable": true
+          },
+          "os": {
+            "type": "string",
+            "nullable": true
+          },
+          "browser": {
+            "type": "string",
+            "nullable": true
+          },
+          "buildVersion": {
+            "type": "string",
+            "nullable": true
+          }
+        },
+        "required": [
+          "environment",
+          "device",
+          "os",
+          "browser",
+          "buildVersion"
+        ]
+      },
+      "ReportLinkedEvidenceDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "Screenshot",
+              "Image",
+              "Text",
+              "URL",
+              "File"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "Pending",
+              "Ready",
+              "Failed",
+              "DeletionPending",
+              "Deleted"
+            ]
+          },
+          "availability": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "unavailable",
+              "deletion_pending",
+              "deleted"
+            ]
+          },
+          "warningMessage": {
+            "type": "string",
+            "nullable": true,
+            "description": "Explicit warning when the evidence file is unavailable, deletion pending, or deleted"
+          },
+          "caption": {
+            "type": "string",
+            "nullable": true
+          },
+          "description": {
+            "type": "string",
+            "nullable": true
+          },
+          "sanitizedUrl": {
+            "type": "string",
+            "nullable": true
+          },
+          "sessionId": {
+            "type": "string",
+            "format": "uuid",
+            "nullable": true
+          },
+          "sessionPurpose": {
+            "type": "string",
+            "nullable": true
+          },
+          "submittedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "capturedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "deletedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "mimeType": {
+            "type": "string",
+            "nullable": true
+          },
+          "pixelWidth": {
+            "type": "number",
+            "nullable": true
+          },
+          "pixelHeight": {
+            "type": "number",
+            "nullable": true
+          },
+          "contentPath": {
+            "type": "string",
+            "nullable": true,
+            "description": "Same-origin authenticated content endpoint only when Ready and available"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "state",
+          "availability",
+          "warningMessage",
+          "caption",
+          "description",
+          "sanitizedUrl",
+          "sessionId",
+          "sessionPurpose",
+          "submittedAt",
+          "capturedAt",
+          "deletedAt",
+          "mimeType",
+          "pixelWidth",
+          "pixelHeight",
+          "contentPath"
+        ]
+      },
+      "ReportFindingEvidenceLinkDto": {
+        "type": "object",
+        "properties": {
+          "linkId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "linkedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "evidence": {
+            "$ref": "#/components/schemas/ReportLinkedEvidenceDto"
+          }
+        },
+        "required": [
+          "linkId",
+          "linkedAt",
+          "evidence"
+        ]
+      },
+      "ReportFindingDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "projectId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "originSessionId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "originSessionPurpose": {
+            "type": "string"
+          },
+          "originSessionStartedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "title": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "Critical",
+              "High",
+              "Medium",
+              "Low"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "Open",
+              "Awaiting Retest",
+              "Verified Fixed",
+              "Rejected"
+            ]
+          },
+          "steps": {
+            "type": "string"
+          },
+          "expectedResult": {
+            "type": "string"
+          },
+          "actualResult": {
+            "type": "string"
+          },
+          "originContext": {
+            "$ref": "#/components/schemas/ReportOriginContextDto"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "evidenceLinks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReportFindingEvidenceLinkDto"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "projectId",
+          "originSessionId",
+          "originSessionPurpose",
+          "originSessionStartedAt",
+          "title",
+          "description",
+          "severity",
+          "status",
+          "steps",
+          "expectedResult",
+          "actualResult",
+          "originContext",
+          "createdAt",
+          "updatedAt",
+          "evidenceLinks"
+        ]
+      },
+      "ProjectReportDto": {
+        "type": "object",
+        "properties": {
+          "generatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "ownerTimezone": {
+            "type": "string"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ReportScopeDto"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/ReportEnvironmentDto"
+          },
+          "snapshotNote": {
+            "type": "string"
+          },
+          "client": {
+            "$ref": "#/components/schemas/ReportClientDto"
+          },
+          "project": {
+            "$ref": "#/components/schemas/ReportProjectDto"
+          },
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReportSessionDto"
+            }
+          },
+          "summary": {
+            "$ref": "#/components/schemas/ReportSummaryDto"
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReportFindingDto"
+            }
+          }
+        },
+        "required": [
+          "generatedAt",
+          "ownerTimezone",
+          "scope",
+          "environment",
+          "snapshotNote",
+          "client",
+          "project",
+          "sessions",
+          "summary",
+          "findings"
         ]
       }
     }

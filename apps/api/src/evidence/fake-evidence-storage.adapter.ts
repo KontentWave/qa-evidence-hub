@@ -4,7 +4,12 @@ import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
-import type { EvidenceStoragePort, PutOnceOptions, StoredFile } from './evidence-storage.port';
+import type {
+  EvidenceStoragePort,
+  LocateOptions,
+  PutOnceOptions,
+  StoredFile,
+} from './evidence-storage.port';
 import {
   StorageObjectNotFoundError,
   StoragePreconditionFailedError,
@@ -21,6 +26,10 @@ export interface FakeFaultPlan {
   uncertainNextPutOnce?: number;
   delayPutOnceMs?: number;
   onPutOnce?: (storageKey: string, bytes: Buffer, sha256: string) => Promise<void>;
+  failNextDelete?: number;
+  failNextLocate?: number;
+  failNextRead?: number;
+  onDelete?: (providerFileId: string) => Promise<void>;
 }
 
 interface StoredMetaRecord {
@@ -118,28 +127,38 @@ export class FakeEvidenceStorageAdapter implements EvidenceStoragePort {
     };
   }
 
-  private async consumeFileFaultPlan(): Promise<'fail' | 'uncertain' | null> {
+  private async consumeFileFaultFlag(
+    key:
+      | 'failNextPutOnce'
+      | 'uncertainNextPutOnce'
+      | 'failNextDelete'
+      | 'failNextLocate'
+      | 'failNextRead',
+  ): Promise<boolean> {
     const planFile = path.join(this.storageDir, '_fault-plan.json');
     try {
       const raw = await fsPromises.readFile(planFile, 'utf8');
-      const parsed = JSON.parse(raw) as {
-        failNextPutOnce?: number;
-        uncertainNextPutOnce?: number;
-      };
-      if (typeof parsed.failNextPutOnce === 'number' && parsed.failNextPutOnce > 0) {
-        parsed.failNextPutOnce -= 1;
+      const parsed = JSON.parse(raw) as Partial<Record<typeof key, number>>;
+      const remaining = parsed[key];
+      if (typeof remaining === 'number' && remaining > 0) {
+        parsed[key] = remaining - 1;
         await fsPromises.writeFile(planFile, JSON.stringify(parsed), { mode: 0o600 });
-        return 'fail';
+        return true;
       }
-      if (typeof parsed.uncertainNextPutOnce === 'number' && parsed.uncertainNextPutOnce > 0) {
-        parsed.uncertainNextPutOnce -= 1;
-        await fsPromises.writeFile(planFile, JSON.stringify(parsed), { mode: 0o600 });
-        return 'uncertain';
-      }
-      return null;
+      return false;
     } catch {
-      return null;
+      return false;
     }
+  }
+
+  private async consumeFileFaultPlan(): Promise<'fail' | 'uncertain' | null> {
+    if (await this.consumeFileFaultFlag('failNextPutOnce')) {
+      return 'fail';
+    }
+    if (await this.consumeFileFaultFlag('uncertainNextPutOnce')) {
+      return 'uncertain';
+    }
+    return null;
   }
 
   public async putOnce(
@@ -239,8 +258,18 @@ export class FakeEvidenceStorageAdapter implements EvidenceStoragePort {
     };
   }
 
-  public async locate(storageKey: string): Promise<StoredFile | null> {
+  public async locate(storageKey: string, options?: LocateOptions): Promise<StoredFile | null> {
     this.locateCalls += 1;
+    if (options?.signal?.aborted) {
+      throw new StorageUncertainWriteError('Storage locate aborted.');
+    }
+    if (await this.consumeFileFaultFlag('failNextLocate')) {
+      throw new StorageUncertainWriteError();
+    }
+    if (this.faultPlan && typeof this.faultPlan.failNextLocate === 'number' && this.faultPlan.failNextLocate > 0) {
+      this.faultPlan.failNextLocate -= 1;
+      throw new StorageUncertainWriteError();
+    }
     const { metaPath } = this.pathsForKey(storageKey);
     try {
       const raw = await fsPromises.readFile(metaPath, 'utf8');
@@ -258,6 +287,13 @@ export class FakeEvidenceStorageAdapter implements EvidenceStoragePort {
 
   public async read(providerFileId: string): Promise<Readable> {
     this.readCalls += 1;
+    if (await this.consumeFileFaultFlag('failNextRead')) {
+      throw new StorageUncertainWriteError();
+    }
+    if (this.faultPlan && typeof this.faultPlan.failNextRead === 'number' && this.faultPlan.failNextRead > 0) {
+      this.faultPlan.failNextRead -= 1;
+      throw new StorageUncertainWriteError();
+    }
     const { dataPath } = this.pathsForKey(providerFileId);
     try {
       await fsPromises.access(dataPath);
@@ -269,6 +305,20 @@ export class FakeEvidenceStorageAdapter implements EvidenceStoragePort {
 
   public async delete(providerFileId: string): Promise<void> {
     this.deleteCalls += 1;
+    if (await this.consumeFileFaultFlag('failNextDelete')) {
+      throw new StorageUncertainWriteError();
+    }
+    if (this.faultPlan) {
+      if (typeof this.faultPlan.failNextDelete === 'number' && this.faultPlan.failNextDelete > 0) {
+        this.faultPlan.failNextDelete -= 1;
+        throw new StorageUncertainWriteError();
+      }
+      if (this.faultPlan.onDelete) {
+        const hook = this.faultPlan.onDelete;
+        this.faultPlan.onDelete = undefined;
+        await hook(providerFileId);
+      }
+    }
     const { dataPath, metaPath } = this.pathsForKey(providerFileId);
     await Promise.all([
       fsPromises.rm(metaPath, { force: true }),

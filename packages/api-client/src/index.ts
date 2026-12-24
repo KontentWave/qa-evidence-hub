@@ -30,6 +30,9 @@ export type ListProjectEvidenceQuery = NonNullable<
 export type EvidenceSummary = components['schemas']['EvidenceDto'];
 export type EvidenceListResponse = components['schemas']['EvidenceListResponseDto'];
 export type DiscardEvidenceResponse = components['schemas']['DiscardEvidenceResponseDto'];
+export type EvidenceDeletionImpact = components['schemas']['EvidenceDeletionImpactDto'];
+export type DeleteEvidenceRequest = components['schemas']['DeleteEvidenceDto'];
+export type DeleteEvidenceResponse = components['schemas']['DeleteEvidenceResponseDto'];
 export type CreateFindingRequest = components['schemas']['CreateFindingDto'];
 export type AddFindingEvidenceLinksRequest = components['schemas']['AddFindingEvidenceLinksDto'];
 export type ListProjectFindingsQuery = NonNullable<
@@ -39,6 +42,9 @@ export type FindingSummary = components['schemas']['FindingSummaryDto'];
 export type FindingDetail = components['schemas']['FindingDetailDto'];
 export type FindingListResponse = components['schemas']['FindingListResponseDto'];
 export type FindingEvidenceLink = components['schemas']['FindingEvidenceLinkDto'];
+export type ProjectReport = components['schemas']['ProjectReportDto'];
+export type ReportFinding = components['schemas']['ReportFindingDto'];
+export type ReportLinkedEvidence = components['schemas']['ReportLinkedEvidenceDto'];
 
 export interface CreateApiClientOptions {
   readonly baseUrl: string;

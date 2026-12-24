@@ -4,6 +4,28 @@ All notable changes to QA Evidence Hub are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-1.0 versions (`0.x.y`) reflect active Phase 1 development on synthetic data only; real client data remains unauthorized until `F03`–`F04` and the section 8 production audit verdict pass in `P1-13`.
 
+## [0.7.0] - 2026-12-24
+
+### Added (`P1-07` — Printable Project Report, Safe Ready Evidence Deletion, and S1 Synthetic Verification)
+
+- **Printable project report (`AC06` `@S1`, `AC07` `@P1-07`):**
+  - Added `apps/api/src/reports/` (`ReportsModule`, `ReportsController`, `ReportBuilderService`, `reports.dto.ts`) exposing `GET /api/v1/clients/:clientId/projects/:projectId/report` with ownership and `(clientId, projectId)` validation, `private, no-store, no-transform` and `nosniff` headers, single `REPEATABLE READ READ ONLY` PostgreSQL snapshot per request across all project sessions, findings (without list pagination limits), and linked screenshots (without unlinked uploads), per-finding counts by severity (`Critical`, `High`, `Medium`, `Low`) and canonical Phase 1 status (`Open`, `Awaiting Retest`, `Verified Fixed`, `Rejected`), and out-of-transaction storage availability checks bounded by per-item (`1.5 s`) and total (`2.5 s`) `AbortSignal` timeouts without exposing provider internals.
+  - Added authenticated Next.js SSR report page `apps/web/app/clients/[clientId]/projects/[projectId]/report/page.tsx` and print components (`ReportPrintControls`, `ReportEvidenceImage`) with owner-timezone generation timestamp, project-wide scope, build/environment metadata, saved-state note, escaped text, sanitized source URLs, `/api/v1/evidence/:id/content` image retrieval, honest `"Evidence unavailable"` / `DeletionPending` / `Deleted` warnings, slow/failed image readiness accounting, and `@media print` styles in `apps/web/app/globals.css`. No PDF engine, persisted report artifact, or background worker is introduced.
+- **Safe deliberate `Ready` evidence deletion (`AC08` `@S1`):**
+  - Added forward migration `20261224000000_ready_evidence_deletion` enabling controlled `Ready -> DeletionPending -> Deleted` transitions on completed upload operations while preserving anti-resurrection and tombstone constraints.
+  - Added `GET /api/v1/evidence/:evidenceId/deletion-impact` and `POST /api/v1/evidence/:evidenceId/delete` (preserving unfinished-upload `/discard`), locking the evidence row `FOR UPDATE` serialized against concurrent linking (`evidence_links` `FOR SHARE`), returning `409 DELETION_IMPACT_CHANGED` when impact counts drift, denying downloads and new links immediately upon `DeletionPending`, settling provider deletion and absence verification outside transactions across both `storageKey` and `provider_file_id`, erasing sensitive metadata, releasing quota once, leaving a minimal `Deleted` tombstone while preserving findings, links, and history, and converging safely across retries and restarts.
+  - Added accessible `ReadyEvidenceDeleteAction` and `IncompleteDeletionControls` (`apps/web/src/components/delete-evidence-dialog.tsx`) with distinct finding/observation/retest counts, survival notice, safe initial focus, keyboard trap, Escape/Cancel no-op, focus restoration, focused error summaries, and retry/refresh recovery.
+- **Executable acceptance, integration, E2E, and benchmark suites:**
+  - Bound all six `P1-07` acceptance scenarios (`AC06` 2 scenarios in `testing-report.feature`, `AC08` 3 scenarios in `evidence-deletion.feature`, `AC07` `@P1-07` project-report block in `private-access.feature`) via `apps/api/cucumber.reports.mjs`, `apps/api/bdd/reports-and-deletion.steps.ts`, and `pnpm test:bdd:reports` (`--expect-scenarios 6`), wired into `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
+  - Added `apps/api/test/report-snapshot.spec.ts`, `apps/api/test/evidence-deletion.spec.ts`, `apps/api/src/reports/report-builder.service.spec.ts`, `apps/web/src/app/reports-and-deletion.spec.tsx`, Playwright Nginx `@S1 @smoke` & `@browser` suite `e2e/report-and-deletion.spec.ts`, and the `500`-finding / `2,000`-evidence HTML report benchmark `scripts/benchmark-report-html.mjs`.
+  - Recorded immutable audit run [20261224T144321Z-2243a86](./audit/20261224T144321Z-2243a86/README.md) (resolving all seven review findings `P107-RV-01`–`P107-RV-07`), reconciled `P1-06` owner sign-off (`VG-P106-01` `PASS`, `P106-RV-02` accepted), and updated `.github/docs/project_sheet.md`, `.github/docs/plugin_integration_map.md`, `.github/docs/runbook.md`, and `.github/docs/adr/004-private-r2-evidence-storage.md`.
+
+### Changed
+
+- Extended `EvidenceStoragePort.locate` and both storage adapters (`R2EvidenceStorageAdapter`, `FakeEvidenceStorageAdapter`) to accept optional `AbortSignal` (`LocateOptions`).
+- Hardened upload retry reconciliation (`EvidenceService`): retrying an upload after a prior `'Uncertain'` attempt when `HEAD` sees no object now fails closed (`503 STORAGE_WRITE_OUTCOME_UNCERTAIN`) instead of issuing a second competing conditional `PUT`, while reconciling an observed object atomically settles the sole prior attempt as `'Committed'` so later `Ready` deletion can always converge safely.
+- Regenerated `apps/api/openapi.json` and `packages/api-client/src/generated/openapi.ts` / `index.ts` for the report and Ready-evidence deletion endpoints.
+
 ## [0.6.3] - 2026-12-23
 
 ### Fixed (`P1-06` `AC03` Frontend Follow-Up — Prevent Duplicate Findings After HTTP 408/429 and During Navigation)

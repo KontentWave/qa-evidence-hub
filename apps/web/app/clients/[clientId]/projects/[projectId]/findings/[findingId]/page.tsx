@@ -1,3 +1,7 @@
+import {
+  IncompleteDeletionControls,
+  ReadyEvidenceDeleteAction,
+} from '../../../../../../../src/components/delete-evidence-dialog';
 import { LinkFindingEvidenceForm } from '../../../../../../../src/components/link-finding-evidence-form';
 import { WorkspaceHeader } from '../../../../../../../src/components/workspace-header';
 import {
@@ -86,7 +90,12 @@ export default async function FindingDetailPage({ params }: FindingDetailPagePro
       <section aria-labelledby="finding-details-heading" className="card">
         <div className="record-item__header">
           <h2 id="finding-details-heading">Finding details</h2>
-          <span className="status-pill status-pill--active">Status: {finding.status}</span>
+          <div className="button-row">
+            <span className="status-pill status-pill--active">Status: {finding.status}</span>
+            <a className="btn-secondary no-print" href={`${base}/report`}>
+              Printable report
+            </a>
+          </div>
         </div>
         <dl className="detail-grid">
           <div className="detail-entry">
@@ -173,22 +182,42 @@ export default async function FindingDetailPage({ params }: FindingDetailPagePro
                     {evidenceStateLabel(evidence.state)}
                   </span>
                 </div>
-                <p className="record-item__meta">
-                  Source:{' '}
-                  {evidence.sessionId ? (
-                    <a href={`${base}/sessions/${evidence.sessionId}`}>
-                      {evidence.sessionPurpose ?? 'Test session'}
-                    </a>
-                  ) : (
-                    'Project-wide (no session)'
-                  )}{' '}
-                  · Submitted{' '}
-                  <time dateTime={evidence.submittedAt}>
-                    {formatUtcInTimeZone(evidence.submittedAt, owner.timezone)}
-                  </time>{' '}
-                  · Linked{' '}
-                  <time dateTime={link.linkedAt}>{formatUtcInTimeZone(link.linkedAt, owner.timezone)}</time>
-                </p>
+                {evidence.state === 'Deleted' ? (
+                  <p className="record-item__meta">
+                    Tombstone ID: {evidence.id}
+                    {evidence.deletedAt ? (
+                      <>
+                        {' · '}Deleted{' '}
+                        <time dateTime={evidence.deletedAt}>
+                          {formatUtcInTimeZone(evidence.deletedAt, owner.timezone)}
+                        </time>
+                      </>
+                    ) : null}
+                    {' · '}Linked{' '}
+                    <time dateTime={link.linkedAt}>
+                      {formatUtcInTimeZone(link.linkedAt, owner.timezone)}
+                    </time>
+                  </p>
+                ) : (
+                  <p className="record-item__meta">
+                    Source:{' '}
+                    {evidence.sessionId ? (
+                      <a href={`${base}/sessions/${evidence.sessionId}`}>
+                        {evidence.sessionPurpose ?? 'Test session'}
+                      </a>
+                    ) : (
+                      'Project-wide (no session)'
+                    )}{' '}
+                    · Submitted{' '}
+                    <time dateTime={evidence.submittedAt}>
+                      {formatUtcInTimeZone(evidence.submittedAt, owner.timezone)}
+                    </time>{' '}
+                    · Linked{' '}
+                    <time dateTime={link.linkedAt}>
+                      {formatUtcInTimeZone(link.linkedAt, owner.timezone)}
+                    </time>
+                  </p>
+                )}
                 {evidence.contentPath ? (
                   <figure className="evidence-figure">
                     <img
@@ -209,6 +238,22 @@ export default async function FindingDetailPage({ params }: FindingDetailPagePro
                       </a>
                     </figcaption>
                   </figure>
+                ) : null}
+                {evidence.state === 'Ready' ? (
+                  <div className="button-row no-print">
+                    <ReadyEvidenceDeleteAction
+                      evidenceId={evidence.id}
+                      evidenceLabel={caption}
+                      projectId={project.id}
+                      returnPath={`${base}/findings/${finding.id}`}
+                    />
+                  </div>
+                ) : evidence.state === 'DeletionPending' ? (
+                  <IncompleteDeletionControls
+                    evidenceId={evidence.id}
+                    projectId={project.id}
+                    returnPath={`${base}/findings/${finding.id}`}
+                  />
                 ) : null}
               </li>
             );

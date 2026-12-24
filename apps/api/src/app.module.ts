@@ -8,6 +8,7 @@ import { FindingsModule } from './findings/findings.module';
 import { HealthModule } from './health/health.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { ProjectsModule } from './projects/projects.module';
+import { ReportsModule } from './reports/reports.module';
 import { SessionsModule } from './sessions/sessions.module';
 
 @Module({})
@@ -24,6 +25,7 @@ export class AppModule {
         SessionsModule,
         EvidenceModule.register(env, options),
         FindingsModule,
+        ReportsModule,
       ],
     };
   }

@@ -55,6 +55,7 @@ describe('API PostgreSQL readiness and baseline migration integration', () => {
         '20261129000000_evidence_and_upload_operations',
         '20261215000000_findings_and_evidence_links',
         '20261218000000_finding_submission_idempotency',
+        '20261224000000_ready_evidence_deletion',
       ]);
       for (const row of migrations.rows) {
         expect(row.finished_at).not.toBeNull();

@@ -162,6 +162,9 @@ export default async function ProjectDetailPage({
           <a className="btn-secondary" href={`/clients/${client.id}/projects/${project.id}/findings`}>
             View findings
           </a>
+          <a className="btn-secondary" href={`/clients/${client.id}/projects/${project.id}/report`}>
+            Printable report
+          </a>
           {project.status === 'Active' ? (
             <a className="btn-primary" href={`/clients/${client.id}/projects/${project.id}/findings/new`}>
               Record a finding

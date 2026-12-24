@@ -39,8 +39,11 @@ import {
 import { EmptyQueryDto } from '../health/health.dto';
 import { ProjectIdParamDto } from '../sessions/sessions.dto';
 import {
+  DeleteEvidenceDto,
+  DeleteEvidenceResponseDto,
   DiscardEvidenceBodyDto,
   DiscardEvidenceResponseDto,
+  EvidenceDeletionImpactDto,
   EvidenceDto,
   EvidenceIdParamDto,
   EvidenceListResponseDto,
@@ -172,6 +175,60 @@ export class EvidenceController {
     @CurrentActor() actor: AuthenticatedActor | undefined,
   ): Promise<EvidenceListResponseDto> {
     return this.evidenceService.listProjectEvidence(actor, params.projectId, query);
+  }
+
+  @Get('evidence/:evidenceId/deletion-impact')
+  @Header('Cache-Control', 'private, no-store, no-transform')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    operationId: 'getEvidenceDeletionImpact',
+    summary: 'Inspect distinct affected finding, observation and retest counts before deleting Ready evidence',
+  })
+  @ApiOkResponse({ description: 'Deletion impact preview', type: EvidenceDeletionImpactDto })
+  @ApiBadRequestResponse({ description: 'Invalid evidence ID' })
+  @ApiUnauthorizedResponse({ description: 'Authentication is required' })
+  @ApiNotFoundResponse({ description: 'Evidence item was not found' })
+  @ApiConflictResponse({ description: 'Unfinished upload must use the discard action instead' })
+  public async getEvidenceDeletionImpact(
+    @Param() params: EvidenceIdParamDto,
+    @Query() _query: EmptyQueryDto,
+    @CurrentActor() actor: AuthenticatedActor | undefined,
+  ): Promise<EvidenceDeletionImpactDto> {
+    return this.evidenceService.getEvidenceDeletionImpact(actor, params.evidenceId);
+  }
+
+  @Post('evidence/:evidenceId/delete')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'private, no-store, no-transform')
+  @Header('X-Content-Type-Options', 'nosniff')
+  @ApiOperation({
+    operationId: 'deleteEvidence',
+    summary:
+      'Confirm deletion of Ready evidence (or retry incomplete DeletionPending cleanup) while preserving findings',
+  })
+  @ApiHeader({
+    name: 'X-CSRF-Token',
+    required: true,
+    description: 'Session-bound anti-CSRF token',
+  })
+  @ApiOkResponse({
+    description: 'Evidence entered DeletionPending or settled to a minimal Deleted tombstone',
+    type: DeleteEvidenceResponseDto,
+  })
+  @ApiBadRequestResponse({ description: 'Invalid evidence ID or confirmation payload' })
+  @ApiUnauthorizedResponse({ description: 'Authentication is required' })
+  @ApiForbiddenResponse({ description: 'Missing or invalid Origin or X-CSRF-Token' })
+  @ApiNotFoundResponse({ description: 'Evidence item was not found in the specified project' })
+  @ApiConflictResponse({
+    description: 'Impact changed before confirmation (DELETION_IMPACT_CHANGED) or evidence is unfinished',
+  })
+  public async deleteEvidence(
+    @Param() params: EvidenceIdParamDto,
+    @Query() _query: EmptyQueryDto,
+    @Body() body: DeleteEvidenceDto,
+    @CurrentActor() actor: AuthenticatedActor | undefined,
+  ): Promise<DeleteEvidenceResponseDto> {
+    return this.evidenceService.deleteEvidence(actor, params.evidenceId, body);
   }
 
   @Get('evidence/:evidenceId')

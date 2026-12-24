@@ -11,8 +11,11 @@ import {
   type ListProjectFindingsQuery,
   type ListProjectSessionsQuery,
   type OwnerSummary,
+  type ProjectReport,
   type ProjectSummary,
   type QaEvidenceHubApiClient,
+  type ReportFinding,
+  type ReportLinkedEvidence,
   type TestSessionListResponse,
   type TestSessionSummary,
 } from '@qa-evidence-hub/api-client';
@@ -30,7 +33,10 @@ export type {
   ListProjectFindingsQuery,
   ListProjectSessionsQuery,
   OwnerSummary,
+  ProjectReport,
   ProjectSummary,
+  ReportFinding,
+  ReportLinkedEvidence,
   TestSessionListResponse,
   TestSessionSummary,
 };
@@ -475,6 +481,31 @@ export async function fetchProjectFindingDetailForOwner(
     const { data, response } = await client.GET(
       '/api/v1/projects/{projectId}/findings/{findingId}',
       { params: { path: { projectId, findingId } } },
+    );
+    return classifyReadResponse(response.status, data);
+  } catch {
+    return { kind: 'error' };
+  }
+}
+
+export async function fetchProjectReportForOwner(
+  clientId: string,
+  projectId: string,
+  rawSessionCookie?: string,
+  customFetch: typeof globalThis.fetch = globalThis.fetch,
+): Promise<SsrReadResult<ProjectReport>> {
+  if (!SAFE_UUID_REGEX.test(clientId) || !SAFE_UUID_REGEX.test(projectId)) {
+    return { kind: 'not_found' };
+  }
+  const token = rawSessionCookie ?? (await getRawSessionCookie());
+  const client = createAuthenticatedSsrClient(token, customFetch);
+  if (!client) {
+    return { kind: 'unauthorized' };
+  }
+  try {
+    const { data, response } = await client.GET(
+      '/api/v1/clients/{clientId}/projects/{projectId}/report',
+      { params: { path: { clientId, projectId } } },
     );
     return classifyReadResponse(response.status, data);
   } catch {
