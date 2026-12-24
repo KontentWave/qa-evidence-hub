@@ -8,6 +8,10 @@ import {
   readApiErrorBody,
 } from '../lib/browser-csrf';
 import { formatUtcInTimeZone } from '../lib/timezone';
+import {
+  IncompleteDeletionControls,
+  ReadyEvidenceDeleteAction,
+} from './delete-evidence-dialog';
 
 export interface EvidenceListProps {
   readonly items: readonly EvidenceSummary[];
@@ -297,34 +301,54 @@ export function EvidenceList({
             ) : null}
 
             {item.state === 'Ready' ? (
-              <figure className="evidence-figure">
-                <img
-                  alt={item.title}
-                  className="evidence-preview-img"
-                  decoding="async"
-                  loading="lazy"
-                  src={contentHref}
-                />
-                <figcaption className="evidence-caption">
-                  {item.mimeType ?? 'image'} · {formatByteCount(item.byteSize)}
-                  {item.pixelWidth && item.pixelHeight
-                    ? ` · ${item.pixelWidth}×${item.pixelHeight} px`
-                    : ''}
-                  {item.sha256 ? ` · SHA-256 ${item.sha256}` : ''}
-                  {' · '}
-                  <a className="no-print" href={contentHref}>
-                    Open original screenshot
-                  </a>
-                </figcaption>
-              </figure>
-            ) : (
+              <>
+                <figure className="evidence-figure">
+                  <img
+                    alt={item.title}
+                    className="evidence-preview-img"
+                    decoding="async"
+                    loading="lazy"
+                    src={contentHref}
+                  />
+                  <figcaption className="evidence-caption">
+                    {item.mimeType ?? 'image'} · {formatByteCount(item.byteSize)}
+                    {item.pixelWidth && item.pixelHeight
+                      ? ` · ${item.pixelWidth}×${item.pixelHeight} px`
+                      : ''}
+                    {item.sha256 ? ` · SHA-256 ${item.sha256}` : ''}
+                    {' · '}
+                    <a className="no-print" href={contentHref}>
+                      Open original screenshot
+                    </a>
+                  </figcaption>
+                </figure>
+                <div className="button-row no-print">
+                  <ReadyEvidenceDeleteAction
+                    evidenceId={item.id}
+                    evidenceLabel={item.title}
+                    fetchImpl={fetchImpl}
+                    onNavigate={onNavigate}
+                    projectId={item.projectId}
+                    returnPath={returnPath}
+                  />
+                </div>
+              </>
+            ) : item.state === 'DeletionPending' ? (
+              <IncompleteDeletionControls
+                evidenceId={item.id}
+                fetchImpl={fetchImpl}
+                onNavigate={onNavigate}
+                projectId={item.projectId}
+                returnPath={returnPath}
+              />
+            ) : item.state === 'Pending' || item.state === 'Failed' ? (
               <UnfinishedEvidenceControls
                 fetchImpl={fetchImpl}
                 item={item}
                 onNavigate={onNavigate}
                 returnPath={returnPath}
               />
-            )}
+            ) : null}
           </li>
         );
       })}

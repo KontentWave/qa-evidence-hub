@@ -75,11 +75,16 @@ export default async function FindingListPage({ params, searchParams }: FindingL
       <section aria-labelledby="findings-list-heading" className="card">
         <div className="record-item__header">
           <h2 id="findings-list-heading">Project findings (newest first)</h2>
-          {project.status === 'Active' ? (
-            <a className="btn-primary no-print" href={`${base}/findings/new`}>
-              Record a finding
+          <div className="button-row no-print">
+            <a className="btn-secondary" href={`${base}/report`}>
+              Printable report
             </a>
-          ) : null}
+            {project.status === 'Active' ? (
+              <a className="btn-primary" href={`${base}/findings/new`}>
+                Record a finding
+              </a>
+            ) : null}
+          </div>
         </div>
         {findingPage === null ? (
           <div className="status-banner status-banner--not-ready" role="alert">
