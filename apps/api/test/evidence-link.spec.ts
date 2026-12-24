@@ -659,7 +659,7 @@ describe('evidence-link integration (P1-06 AC03/AC07)', () => {
 
     // A linked Ready item can still become a tombstone; the link stays and no new link may target it.
     await pgClient.query(
-      `UPDATE "evidence" SET "state" = 'Deleted', "deleted_at" = now(), "title" = NULL, "description" = NULL,
+      `UPDATE "evidence" SET "state" = 'Deleted', "deleted_at" = now(), "session_id" = NULL, "title" = NULL, "description" = NULL,
          "source_label" = NULL, "tags" = ARRAY[]::text[], "captured_at" = NULL, "sanitized_url" = NULL,
          "page_title" = NULL, "viewport" = NULL, "tested_browser" = NULL, "body" = NULL, "storage_key" = NULL,
          "provider_file_id" = NULL, "original_filename" = NULL, "mime_type" = NULL, "byte_size" = NULL,

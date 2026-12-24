@@ -17,6 +17,7 @@
     "test:bdd:engagement": "prisma generate && prisma migrate deploy && node -e \"require('node:fs').mkdirSync('coverage', { recursive: true })\" && tsc -p tsconfig.bdd.json && cucumber-js --config cucumber.engagement.mjs",
     "test:bdd:evidence": "prisma generate && prisma migrate deploy && node -e \"require('node:fs').mkdirSync('coverage', { recursive: true })\" && tsc -p tsconfig.bdd.json && cucumber-js --config cucumber.evidence.mjs",
     "test:bdd:findings": "prisma generate && prisma migrate deploy && node -e \"require('node:fs').mkdirSync('coverage', { recursive: true })\" && tsc -p tsconfig.bdd.json && cucumber-js --config cucumber.findings.mjs",
+    "test:bdd:reports": "prisma generate && prisma migrate deploy && node -e \"require('node:fs').mkdirSync('coverage', { recursive: true })\" && tsc -p tsconfig.bdd.json && cucumber-js --config cucumber.reports.mjs",
     "openapi:export": "prisma generate && tsc -p tsconfig.build.json && node dist/openapi/export-openapi.js",
     "openapi:check": "prisma generate && tsc -p tsconfig.build.json && node dist/openapi/export-openapi.js --check"
   },

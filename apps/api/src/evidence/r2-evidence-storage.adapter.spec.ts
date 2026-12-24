@@ -268,13 +268,17 @@ describe('R2EvidenceStorageAdapter and FakeEvidenceStorageAdapter (P1-05)', () =
     });
 
     const sha256 = 'a'.repeat(64);
+    const locateController = new AbortController();
     sendMock.mockResolvedValueOnce({
       ContentLength: 512,
       Metadata: { sha256: sha256.toUpperCase() },
       ETag: 'W/"opaque"',
     });
-    const located = await adapter.locate('evidence/22222222-3333-4444-8555-666666666666');
+    const located = await adapter.locate('evidence/22222222-3333-4444-8555-666666666666', {
+      signal: locateController.signal,
+    });
     expect(sendMock.mock.calls[0]?.[0]).toBeInstanceOf(HeadObjectCommand);
+    expect(sendMock.mock.calls[0]?.[1]).toEqual({ abortSignal: locateController.signal });
     expect(located).toEqual({
       providerFileId: 'evidence/22222222-3333-4444-8555-666666666666',
       sha256,

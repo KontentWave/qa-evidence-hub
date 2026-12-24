@@ -9,6 +9,7 @@ import sharp from 'sharp';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { AuthenticatedActor } from '../auth/auth.decorators';
 import {
+  EvidenceDeletionImpactConflictException,
   EvidenceOperationException,
   RequestValidationException,
 } from '../common/http-exception.filter';
@@ -365,6 +366,31 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
           },
         ];
       }
+      if (sql.includes("SET") && sql.includes("'Deleted'::\"upload_operation_status\"")) {
+        const opId = values[0] as string;
+        const op = ops.get(opId)!;
+        op.status = 'Deleted';
+        op.reservedBytes = 0n;
+        op.validatedMimeType = null;
+        op.validatedByteSize = null;
+        op.validatedSha256 = null;
+        op.leaseLive = false;
+        return 1;
+      }
+      if (sql.includes("SET") && sql.includes("'Deleted'::\"evidence_state\"")) {
+        const evId = values[0] as string;
+        const ev = evidences.get(evId);
+        if (ev) {
+          ev.state = 'Deleted';
+          ev.sessionId = null;
+        }
+        return sql.includes('RETURNING') ? [{ deleted_at: fixedNow }] : 1;
+      }
+      if (sql.includes('SELECT "provider_file_id"') && sql.includes('FROM "evidence"')) {
+        const evId = values[0] as string;
+        const ev = evidences.get(evId);
+        return ev ? [{ provider_file_id: (ev.providerFileId as string | null) ?? null }] : [];
+      }
       if (sql.includes('FROM "evidence"') && sql.includes('FOR UPDATE')) {
         const evId = values[0] as string;
         const ev = evidences.get(evId);
@@ -404,10 +430,18 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
       }
       if (sql.includes('UPDATE "evidence_upload_attempts"') && sql.includes("'Committed'")) {
         const idOrOp = values[0] as string;
+        const excludedId = sql.includes('AND "id" <>') ? (values[1] as string) : null;
         const a = attempts.get(idOrOp);
-        if (a) a.state = 'Committed';
-        for (const item of attempts.values()) {
-          if (item.operationId === idOrOp) item.state = 'Committed';
+        if (a && !excludedId) a.state = 'Committed';
+        const opAttempts = [...attempts.values()].filter((item) => item.operationId === idOrOp);
+        const nonRejected = opAttempts.filter((item) => item.state !== 'RejectedNoCommit');
+        const requiresSingle = sql.includes("<> 'RejectedNoCommit'");
+        if (!requiresSingle || nonRejected.length === 1) {
+          for (const item of opAttempts) {
+            if (item.id !== excludedId && (item.state === 'InFlight' || item.state === 'Uncertain')) {
+              item.state = 'Committed';
+            }
+          }
         }
         return 1;
       }
@@ -433,6 +467,17 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
             committed_cnt: list.filter((a) => a.state === 'Committed').length,
           },
         ];
+      }
+      if (
+        sql.includes('FROM "evidence_upload_attempts"') &&
+        sql.includes("= 'Uncertain'") &&
+        sql.includes('AND "id" <>')
+      ) {
+        const [opId, excludedId] = values as [string, string];
+        const cnt = [...attempts.values()].filter(
+          (a) => a.operationId === opId && a.id !== excludedId && a.state === 'Uncertain',
+        ).length;
+        return [{ cnt }];
       }
       if (sql.includes('FROM "evidence_upload_attempts"')) {
         const opId = values[0] as string;
@@ -464,20 +509,6 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
         if (op.reservedBytes <= 0n) {
           op.reservedBytes = retainBytes;
         }
-        return 1;
-      }
-      if (sql.includes("SET") && sql.includes("'Deleted'::\"upload_operation_status\"")) {
-        const opId = values[0] as string;
-        const op = ops.get(opId)!;
-        op.status = 'Deleted';
-        op.reservedBytes = 0n;
-        op.leaseLive = false;
-        return 1;
-      }
-      if (sql.includes("SET") && sql.includes("'Deleted'::\"evidence_state\"")) {
-        const evId = values[0] as string;
-        const ev = evidences.get(evId);
-        if (ev) ev.state = 'Deleted';
         return 1;
       }
       if (sql.includes("SET") && sql.includes("'Failed'::\"upload_operation_status\"")) {
@@ -1314,6 +1345,44 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
     ).rejects.toBeInstanceOf(EvidenceOperationException);
     ops.delete(blockerId);
 
+    // Retry blocked while a prior attempt is Uncertain and storage locate returns null (no duplicate PUT)
+    storage.injectFault({
+      onPutOnce: async () => {
+        throw new StorageUncertainWriteError();
+      },
+    });
+    let uncertainRetryOpId = '';
+    try {
+      await service.uploadScreenshotFromRequest(
+        ACTOR,
+        buildMultipartRequest([
+          { kind: 'field', name: 'projectId', value: PROJECT_ID },
+          { kind: 'field', name: 'title', value: 'Uncertain without object' },
+          { kind: 'file', fieldName: 'file', filename: 'uo.png', mimeType: 'image/png', bytes: validPng },
+        ]),
+      );
+    } catch (e) {
+      uncertainRetryOpId = (e as EvidenceOperationException).details.operationId!;
+    }
+    await expect(
+      service.retryUploadFromRequest(
+        ACTOR,
+        uncertainRetryOpId,
+        buildMultipartRequest([
+          { kind: 'file', fieldName: 'file', filename: 'uo.png', mimeType: 'image/png', bytes: validPng },
+        ]),
+      ),
+    ).rejects.toMatchObject({
+      details: expect.objectContaining({ code: 'STORAGE_WRITE_OUTCOME_UNCERTAIN' }),
+    });
+
+    // FakeEvidenceStorageAdapter.locate respects an already-aborted AbortSignal
+    const abortedLocate = new AbortController();
+    abortedLocate.abort();
+    await expect(
+      storage.locate(`evidence/${uncertainRetryOpId}`, { signal: abortedLocate.signal }),
+    ).rejects.toBeInstanceOf(StorageUncertainWriteError);
+
     // Missing discard operation -> 404
     await expect(
       service.discardUploadOperation(ACTOR, '99999999-9999-4999-8999-999999999999'),
@@ -1508,6 +1577,432 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
       );
 
       expect(await fs.readdir(tempDir)).toEqual([stagedName(ABANDONED_OPERATION_ID)]);
+    });
+  });
+
+  describe('Ready evidence deletion, TempUploadManager.removeForOperation, and FakeEvidenceStorageAdapter faults (P1-07)', () => {
+    it('removeForOperation removes matching temp files, ignores missing dirs, and refuses active in-flight files', async () => {
+      const missingDir = path.join(tmpRoot, `missing-dir-${crypto.randomUUID()}`);
+      const missingMgr = new TempUploadManager(missingDir, 1024 * 1024);
+      expect(await missingMgr.removeForOperation(crypto.randomUUID())).toBe(true);
+
+      const dir = path.join(tmpRoot, `rm-op-${crypto.randomUUID()}`);
+      const mgr = new TempUploadManager(dir, 1024 * 1024);
+      await mgr.ensurePrivateDir();
+      const targetOp = crypto.randomUUID();
+      const otherOp = crypto.randomUUID();
+      const targetFile = path.join(dir, `upload-${targetOp}-1111.part`);
+      const otherFile = path.join(dir, `upload-${otherOp}-2222.part`);
+      await fs.writeFile(targetFile, 'target');
+      await fs.writeFile(otherFile, 'other');
+      await fs.mkdir(path.join(dir, 'nested-subdir'));
+
+      // Active file blocks removal safely
+      mgr.registerActiveFile(targetFile);
+      expect(await mgr.removeForOperation(targetOp)).toBe(false);
+      mgr.unregisterActiveFile(targetFile);
+
+      // Once unregistered, only targetOp is removed and otherOp stays untouched
+      expect(await mgr.removeForOperation(targetOp)).toBe(true);
+      const remaining = await fs.readdir(dir);
+      expect(remaining).toContain(`upload-${otherOp}-2222.part`);
+      expect(remaining).not.toContain(`upload-${targetOp}-1111.part`);
+    });
+
+    it('FakeEvidenceStorageAdapter honors in-memory and file-backed fault flags for delete, locate, and read', async () => {
+      const dir = path.join(tmpRoot, `fake-faults-${crypto.randomUUID()}`);
+      const adapter = new FakeEvidenceStorageAdapter({ storageDir: dir });
+      const payload = Buffer.from('synthetic-image-bytes');
+      const sha = crypto.createHash('sha256').update(payload).digest('hex');
+      const key = `evidence/${crypto.randomUUID()}`;
+      await adapter.putOnce(key, Readable.from([payload]), 'image/png', sha);
+
+      // In-memory failNextLocate, failNextRead, failNextDelete, and onDelete
+      adapter.injectFault({ failNextLocate: 1 });
+      await expect(adapter.locate(key)).rejects.toBeInstanceOf(StorageUncertainWriteError);
+      expect(await adapter.locate(key)).not.toBeNull();
+
+      adapter.injectFault({ failNextRead: 1 });
+      await expect(adapter.read(key)).rejects.toBeInstanceOf(StorageUncertainWriteError);
+      const stream = await adapter.read(key);
+      stream.destroy();
+
+      adapter.injectFault({ failNextDelete: 1 });
+      await expect(adapter.delete(key)).rejects.toBeInstanceOf(StorageUncertainWriteError);
+      expect(await adapter.locate(key)).not.toBeNull();
+
+      let onDeleteCalled = false;
+      adapter.injectFault({
+        onDelete: async () => {
+          onDeleteCalled = true;
+        },
+      });
+      await adapter.delete(key);
+      expect(onDeleteCalled).toBe(true);
+      expect(await adapter.locate(key)).toBeNull();
+
+      // File-backed fault plan survives adapter restart
+      await adapter.putOnce(key, Readable.from([payload]), 'image/png', sha);
+      await fs.writeFile(
+        path.join(dir, '_fault-plan.json'),
+        JSON.stringify({ failNextDelete: 1, failNextLocate: 1, failNextRead: 1 }),
+      );
+      const restarted = new FakeEvidenceStorageAdapter({ storageDir: dir });
+      await expect(restarted.locate(key)).rejects.toBeInstanceOf(StorageUncertainWriteError);
+      await expect(restarted.read(key)).rejects.toBeInstanceOf(StorageUncertainWriteError);
+      await expect(restarted.delete(key)).rejects.toBeInstanceOf(StorageUncertainWriteError);
+      await restarted.delete(key);
+      expect(await restarted.locate(key)).toBeNull();
+    });
+
+    it('covers getEvidenceDeletionImpact and deleteEvidence impact checks, conflicts, retries, and synthetic ops', async () => {
+      const tempDir = path.join(tmpRoot, `del-unit-tmp-${crypto.randomUUID()}`);
+      const fakeDir = path.join(tmpRoot, `del-unit-fake-${crypto.randomUUID()}`);
+      const env = validateApiEnv({
+        NODE_ENV: 'test',
+        DATABASE_URL: 'postgresql://qaeh:synthetic@localhost:5432/qaeh',
+        TRUST_PROXY: 'false',
+        APP_ORIGIN: 'http://127.0.0.1:8080',
+        EVIDENCE_STORAGE_PROVIDER: 'fake',
+        EVIDENCE_FAKE_STORAGE_DIR: fakeDir,
+        EVIDENCE_TEMP_DIR: tempDir,
+      });
+      const storage = new FakeEvidenceStorageAdapter({ storageDir: fakeDir });
+      const tempManager = new TempUploadManager(tempDir, env.evidenceTempMaxBytes);
+      const fixedNow = new Date('2026-12-24T12:00:00.000Z');
+
+      interface EvRow {
+        id: string;
+        projectId: string;
+        createdBy: string;
+        state: 'Pending' | 'Ready' | 'Failed' | 'DeletionPending' | 'Deleted';
+        title: string | null;
+        storageKey: string | null;
+        providerFileId: string | null;
+        mimeType: string | null;
+        byteSize: number | null;
+        sha256: string | null;
+        deletedAt: Date | null;
+        findingCount: number;
+      }
+      interface OpRow {
+        id: string;
+        evidenceId: string;
+        ownerId: string;
+        storageKey: string;
+        status: 'Pending' | 'Completed' | 'Failed' | 'DeletionPending' | 'Deleted';
+        currentGeneration: number;
+        canceledAt: Date | null;
+        validatedByteSize: number | null;
+      }
+
+      const evMap = new Map<string, EvRow>();
+      const opMap = new Map<string, OpRow>();
+
+      const makeKey = (id: string) => `evidence/${id}`;
+      const putStored = async (key: string) => {
+        const buf = Buffer.from('png-bytes');
+        await storage.putOnce(
+          key,
+          Readable.from([buf]),
+          'image/png',
+          crypto.createHash('sha256').update(buf).digest('hex'),
+        );
+      };
+
+      const readyEvId = crypto.randomUUID();
+      const readyOpId = crypto.randomUUID();
+      await putStored(makeKey(readyOpId));
+      evMap.set(readyEvId, {
+        id: readyEvId,
+        projectId: PROJECT_ID,
+        createdBy: ACTOR.ownerId,
+        state: 'Ready',
+        title: 'Ready screenshot',
+        storageKey: makeKey(readyOpId),
+        providerFileId: makeKey(readyOpId),
+        mimeType: 'image/png',
+        byteSize: 9,
+        sha256: 'a'.repeat(64),
+        deletedAt: null,
+        findingCount: 2,
+      });
+      opMap.set(readyOpId, {
+        id: readyOpId,
+        evidenceId: readyEvId,
+        ownerId: ACTOR.ownerId,
+        storageKey: makeKey(readyOpId),
+        status: 'Completed',
+        currentGeneration: 1,
+        canceledAt: null,
+        validatedByteSize: 9,
+      });
+
+      const pendingEvId = crypto.randomUUID();
+      evMap.set(pendingEvId, {
+        id: pendingEvId,
+        projectId: PROJECT_ID,
+        createdBy: ACTOR.ownerId,
+        state: 'Pending',
+        title: 'Pending upload',
+        storageKey: null,
+        providerFileId: null,
+        mimeType: null,
+        byteSize: null,
+        sha256: null,
+        deletedAt: null,
+        findingCount: 0,
+      });
+
+      const noOpEvId = crypto.randomUUID();
+      await putStored(makeKey(noOpEvId));
+      evMap.set(noOpEvId, {
+        id: noOpEvId,
+        projectId: PROJECT_ID,
+        createdBy: ACTOR.ownerId,
+        state: 'Ready',
+        title: 'Legacy Ready without op',
+        storageKey: makeKey(noOpEvId),
+        providerFileId: makeKey(noOpEvId),
+        mimeType: 'image/png',
+        byteSize: 9,
+        sha256: 'b'.repeat(64),
+        deletedAt: null,
+        findingCount: 0,
+      });
+
+      const executeSql = (sql: string, values: unknown[]): unknown => {
+        if (sql.includes('COUNT(DISTINCT "finding_id")')) {
+          const ev = evMap.get(values[0] as string);
+          return [{ cnt: ev?.findingCount ?? 0 }];
+        }
+        if (sql.includes('FROM "evidence_upload_operations"') && sql.includes('WHERE "evidence_id"')) {
+          const evId = values[0] as string;
+          const found = [...opMap.values()].find((o) => o.evidenceId === evId);
+          return found
+            ? [
+                {
+                  id: found.id,
+                  owner_id: found.ownerId,
+                  storage_key: found.storageKey,
+                  status: found.status,
+                  current_generation: found.currentGeneration,
+                  canceled_at: found.canceledAt,
+                  validated_byte_size: found.validatedByteSize,
+                },
+              ]
+            : [];
+        }
+        if (sql.includes('FROM "evidence_upload_operations"') && sql.includes('WHERE "id"')) {
+          const op = opMap.get(values[0] as string);
+          return op
+            ? [
+                {
+                  status: op.status,
+                  current_generation: op.currentGeneration,
+                  deleted_at: op.status === 'Deleted' ? fixedNow : null,
+                },
+              ]
+            : [];
+        }
+        if (sql.includes('FROM "evidence"') && sql.includes('FOR UPDATE')) {
+          const ev = evMap.get(values[0] as string);
+          return ev
+            ? [
+                {
+                  id: ev.id,
+                  project_id: ev.projectId,
+                  created_by: ev.createdBy,
+                  state: ev.state,
+                  storage_key: ev.storageKey,
+                  provider_file_id: ev.providerFileId,
+                  mime_type: ev.mimeType,
+                  byte_size: ev.byteSize,
+                  sha256: ev.sha256,
+                  deleted_at: ev.deletedAt,
+                },
+              ]
+            : [];
+        }
+        if (sql.includes('INSERT INTO "evidence_upload_operations"')) {
+          const [id, evidenceId, ownerId, , storageKey] = values as [
+            string,
+            string,
+            string,
+            string,
+            string,
+          ];
+          opMap.set(id, {
+            id,
+            evidenceId,
+            ownerId,
+            storageKey,
+            status: 'DeletionPending',
+            currentGeneration: 1,
+            canceledAt: fixedNow,
+            validatedByteSize: 9,
+          });
+          return 1;
+        }
+        if (sql.includes('UPDATE "evidence_upload_operations"') && sql.includes("'DeletionPending'")) {
+          const [nextGen, , opId] = values as [number, bigint, string, number];
+          const op = opMap.get(opId)!;
+          op.status = 'DeletionPending';
+          op.currentGeneration = nextGen;
+          op.canceledAt = fixedNow;
+          return 1;
+        }
+        if (sql.includes('UPDATE "evidence"') && sql.includes("'DeletionPending'")) {
+          const ev = evMap.get(values[0] as string)!;
+          ev.state = 'DeletionPending';
+          return 1;
+        }
+        if (sql.includes('FROM "evidence_upload_attempts"')) {
+          return [{ cnt: 0 }];
+        }
+        if (sql.includes('UPDATE "evidence_upload_operations"') && sql.includes("'Deleted'")) {
+          const op = opMap.get(values[0] as string)!;
+          op.status = 'Deleted';
+          return 1;
+        }
+        if (sql.includes('UPDATE "evidence"') && sql.includes("'Deleted'")) {
+          const ev = evMap.get(values[0] as string)!;
+          ev.state = 'Deleted';
+          ev.title = null;
+          ev.deletedAt = fixedNow;
+          return [{ deleted_at: fixedNow }];
+        }
+        return [];
+      };
+
+      const txStub = {
+        $queryRaw: (tpl: TemplateStringsArray, ...vals: unknown[]) =>
+          Promise.resolve(executeSql(tpl.join('?'), vals)),
+        $executeRaw: (tpl: TemplateStringsArray, ...vals: unknown[]) =>
+          Promise.resolve(executeSql(tpl.join('?'), vals)),
+      };
+
+      const prismaStub = {
+        client: {
+          ...txStub,
+          $transaction: async <T>(fn: (tx: typeof txStub) => Promise<T>) => fn(txStub),
+          evidence: {
+            findFirst: async ({ where }: { where: { id: string; createdBy: string } }) => {
+              const ev = evMap.get(where.id);
+              if (!ev || ev.createdBy !== where.createdBy) {
+                return null;
+              }
+              const op = [...opMap.values()].find((o) => o.evidenceId === ev.id);
+              return {
+                id: ev.id,
+                projectId: ev.projectId,
+                state: ev.state,
+                title: ev.title,
+                deletedAt: ev.deletedAt,
+                uploadOperation: op ? { id: op.id } : null,
+              };
+            },
+          },
+        },
+      } as unknown as PrismaService;
+
+      const service = new EvidenceService(
+        prismaStub,
+        storage,
+        new EvidenceValidator(),
+        tempManager,
+        env,
+        { runStartupCleanup: false },
+      );
+
+      // Impact: missing -> 404, Pending -> 409, Ready -> counts
+      await expect(
+        service.getEvidenceDeletionImpact(ACTOR, crypto.randomUUID()),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      await expect(
+        service.getEvidenceDeletionImpact(ACTOR, pendingEvId),
+      ).rejects.toBeInstanceOf(EvidenceOperationException);
+      const impact = await service.getEvidenceDeletionImpact(ACTOR, readyEvId);
+      expect(impact.affectedFindingCount).toBe(2);
+      expect(impact.affectedObservationCount).toBe(0);
+      expect(impact.affectedRetestCount).toBe(0);
+      expect(impact.canDelete).toBe(true);
+
+      // Delete validation errors: negative count, omitted counts on Ready, wrong project, Pending state
+      await expect(
+        service.deleteEvidence(ACTOR, readyEvId, {
+          projectId: PROJECT_ID,
+          expectedFindingCount: -1,
+          expectedObservationCount: 0,
+          expectedRetestCount: 0,
+        }),
+      ).rejects.toBeInstanceOf(RequestValidationException);
+      await expect(
+        service.deleteEvidence(ACTOR, readyEvId, { projectId: PROJECT_ID }),
+      ).rejects.toBeInstanceOf(RequestValidationException);
+      await expect(
+        service.deleteEvidence(ACTOR, readyEvId, {
+          projectId: crypto.randomUUID(),
+          expectedFindingCount: 2,
+          expectedObservationCount: 0,
+          expectedRetestCount: 0,
+        }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      await expect(
+        service.deleteEvidence(ACTOR, pendingEvId, {
+          projectId: PROJECT_ID,
+          expectedFindingCount: 0,
+          expectedObservationCount: 0,
+          expectedRetestCount: 0,
+        }),
+      ).rejects.toBeInstanceOf(EvidenceOperationException);
+
+      // Stale confirmation -> 409 DELETION_IMPACT_CHANGED
+      await expect(
+        service.deleteEvidence(ACTOR, readyEvId, {
+          projectId: PROJECT_ID,
+          expectedFindingCount: 1,
+          expectedObservationCount: 0,
+          expectedRetestCount: 0,
+        }),
+      ).rejects.toBeInstanceOf(EvidenceDeletionImpactConflictException);
+
+      // Provider delete failure -> DeletionPending, then retry with just { projectId } -> Deleted, then idempotent!
+      storage.injectFault({ failNextDelete: 1 });
+      const pendingRes = await service.deleteEvidence(ACTOR, readyEvId, {
+        projectId: PROJECT_ID,
+        expectedFindingCount: 2,
+        expectedObservationCount: 0,
+        expectedRetestCount: 0,
+      });
+      expect(pendingRes.state).toBe('DeletionPending');
+      expect(pendingRes.quotaReleased).toBe(false);
+
+      const retriedRes = await service.deleteEvidence(ACTOR, readyEvId, { projectId: PROJECT_ID });
+      expect(retriedRes.state).toBe('Deleted');
+      expect(retriedRes.quotaReleased).toBe(true);
+      expect(retriedRes.deletedAt).toBe(fixedNow.toISOString());
+
+      const idempotentRes = await service.deleteEvidence(ACTOR, readyEvId, {
+        projectId: PROJECT_ID,
+      });
+      expect(idempotentRes.state).toBe('Deleted');
+      expect(idempotentRes.quotaReleased).toBe(true);
+
+      const postDeleteImpact = await service.getEvidenceDeletionImpact(ACTOR, readyEvId);
+      expect(postDeleteImpact.state).toBe('Deleted');
+      expect(postDeleteImpact.title).toBeNull();
+      expect(postDeleteImpact.canDelete).toBe(false);
+
+      // Ready evidence without an upload operation creates a synthetic DeletionPending op and settles to Deleted
+      const syntheticRes = await service.deleteEvidence(ACTOR, noOpEvId, {
+        projectId: PROJECT_ID,
+        expectedFindingCount: 0,
+        expectedObservationCount: 0,
+        expectedRetestCount: 0,
+      });
+      expect(syntheticRes.state).toBe('Deleted');
+      expect(syntheticRes.quotaReleased).toBe(true);
     });
   });
 });
