@@ -17,12 +17,14 @@ import {
   type Evidence,
   EvidenceKind,
   EvidenceState,
+  type Prisma,
   ProjectStatus,
   UploadAttemptState,
   UploadOperationStatus,
 } from '@prisma/client';
 import type { AuthenticatedActor } from '../auth/auth.decorators';
 import {
+  EvidenceDeletionImpactConflictException,
   EvidenceOperationException,
   RequestValidationException,
 } from '../common/http-exception.filter';
@@ -38,9 +40,12 @@ import {
 import { API_ENV, type ApiEnv } from '../config/env.validation';
 import { PrismaService } from '../prisma/prisma.service';
 import {
+  type DeleteEvidenceDto,
+  type DeleteEvidenceResponseDto,
   type DiscardEvidenceResponseDto,
   EVIDENCE_LIST_DEFAULT_LIMIT,
   EVIDENCE_LIST_MAX_LIMIT,
+  type EvidenceDeletionImpactDto,
   type EvidenceDto,
   type EvidenceListResponseDto,
 } from './evidence.dto';
@@ -890,6 +895,26 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
               evidenceId: existingOp.evidence.id,
             });
           }
+          const latest = await this.prismaService.client.evidenceUploadOperation.findUnique({
+            where: { id: operationId },
+            select: {
+              status: true,
+              evidence: { select: { state: true } },
+            },
+          });
+          if (
+            !latest ||
+            latest.status !== UploadOperationStatus.Completed ||
+            latest.evidence?.state !== EvidenceState.Ready
+          ) {
+            throw new EvidenceOperationException({
+              status: HttpStatus.CONFLICT,
+              code: 'OPERATION_NOT_RETRYABLE',
+              message: 'Canceled or deleted upload operations cannot be retried.',
+              operationId,
+              evidenceId: existingOp.evidence.id,
+            });
+          }
           return toEvidenceDto(existingOp.evidence, null);
         } finally {
           await receivedCompleted.cleanup();
@@ -1310,13 +1335,41 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           }
           providerFileId = locatedBeforePut.providerFileId;
           reconciledExisting = true;
-          await this.prismaService.client.$executeRaw`
-            UPDATE "evidence_upload_attempts"
-            SET
-              "state" = 'Committed'::"upload_attempt_state",
-              "settled_at" = CURRENT_TIMESTAMP
-            WHERE "id" = ${params.attemptId}::uuid
+          await this.settleReconciledExistingAttempt(
+            params.operationId,
+            params.attemptId,
+            'RECONCILED_EXISTING_OBJECT',
+          );
+        } else {
+          const priorUncertain = await this.prismaService.client.$queryRaw<
+            Array<{ cnt: number }>
+          >`
+            SELECT COUNT(*)::int AS "cnt"
+            FROM "evidence_upload_attempts"
+            WHERE "operation_id" = ${params.operationId}::uuid
+              AND "id" <> ${params.attemptId}::uuid
+              AND "state" = 'Uncertain'
           `;
+          if ((priorUncertain[0]?.cnt ?? 0) > 0) {
+            await this.recordAttemptOutcomeAndDormantFail({
+              operationId: params.operationId,
+              evidenceId: params.evidenceId,
+              attemptId: params.attemptId,
+              generation: params.generation,
+              attemptState: UploadAttemptState.RejectedNoCommit,
+              failureCode: 'PRIOR_ATTEMPT_UNCERTAIN',
+              canReleaseQuotaIfAlone: false,
+            });
+            throw new EvidenceOperationException({
+              status: HttpStatus.SERVICE_UNAVAILABLE,
+              code: 'STORAGE_WRITE_OUTCOME_UNCERTAIN',
+              message:
+                'A previous upload attempt still has an uncertain storage outcome. Wait for reconciliation or upload a new screenshot instead.',
+              operationId: params.operationId,
+              evidenceId: params.evidenceId,
+              state: EvidenceState.Failed,
+            });
+          }
         }
       }
 
@@ -1421,13 +1474,11 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
             }
 
             providerFileId = located.providerFileId;
-            await this.prismaService.client.$executeRaw`
-              UPDATE "evidence_upload_attempts"
-              SET
-                "state" = 'Committed'::"upload_attempt_state",
-                "settled_at" = CURRENT_TIMESTAMP
-              WHERE "id" = ${params.attemptId}::uuid
-            `;
+            await this.settleReconciledExistingAttempt(
+              params.operationId,
+              params.attemptId,
+              'PRECONDITION_412_ALREADY_COMMITTED',
+            );
           } else if (error instanceof StorageProviderRejectedError) {
             await this.recordAttemptOutcomeAndDormantFail({
               operationId: params.operationId,
@@ -1861,12 +1912,434 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
       ]);
     }
 
-    return this.trySettleDeletionPendingOperation(
+    const settled = await this.trySettleDeletionPendingOperation(
       operationId,
       canceledInfo.evidenceId,
       canceledInfo.storageKey,
       canceledInfo.expectedGeneration,
     );
+    return {
+      operationId: settled.operationId,
+      evidenceId: settled.evidenceId,
+      state: settled.state,
+      quotaReleased: settled.quotaReleased,
+    };
+  }
+
+  public async getEvidenceDeletionImpact(
+    actor: AuthenticatedActor | undefined,
+    rawEvidenceId: string,
+  ): Promise<EvidenceDeletionImpactDto> {
+    assertAuthorizedDomainActor(actor);
+    const evidenceId = assertValidUuidField('evidenceId', rawEvidenceId).toLowerCase();
+
+    const row = await this.prismaService.client.evidence.findFirst({
+      where: {
+        id: evidenceId,
+        createdBy: actor.ownerId,
+      },
+      select: {
+        id: true,
+        projectId: true,
+        state: true,
+        title: true,
+        deletedAt: true,
+        uploadOperation: { select: { id: true } },
+      },
+    });
+    if (!row) {
+      throw new NotFoundException();
+    }
+
+    if (row.state === EvidenceState.Pending || row.state === EvidenceState.Failed) {
+      throw new EvidenceOperationException({
+        status: HttpStatus.CONFLICT,
+        code: 'EVIDENCE_NOT_READY_FOR_DELETION',
+        message: 'Unfinished uploads must be discarded via the upload-discard action.',
+        operationId: row.uploadOperation?.id,
+        evidenceId: row.id,
+        state: row.state,
+      });
+    }
+
+    const impactRows = await this.prismaService.client.$queryRaw<Array<{ cnt: number }>>`
+      SELECT COUNT(DISTINCT "finding_id")::int AS "cnt"
+      FROM "evidence_links"
+      WHERE "evidence_id" = ${row.id}::uuid
+        AND "project_id" = ${row.projectId}::uuid
+    `;
+    const affectedFindingCount = impactRows[0]?.cnt ?? 0;
+
+    return {
+      evidenceId: row.id,
+      projectId: row.projectId,
+      state: row.state as 'Ready' | 'DeletionPending' | 'Deleted',
+      title: row.state === EvidenceState.Deleted ? null : row.title,
+      affectedFindingCount,
+      affectedObservationCount: 0,
+      affectedRetestCount: 0,
+      canDelete:
+        row.state === EvidenceState.Ready || row.state === EvidenceState.DeletionPending,
+      deletedAt: row.deletedAt ? row.deletedAt.toISOString() : null,
+    };
+  }
+
+  private async insertSyntheticDeletionPendingOperation(
+    tx: Prisma.TransactionClient,
+    ownerId: string,
+    evRow: {
+      readonly id: string;
+      readonly project_id: string;
+      readonly storage_key: string | null;
+      readonly mime_type: string | null;
+      readonly byte_size: number | null;
+      readonly sha256: string | null;
+    },
+  ): Promise<{
+    id: string;
+    owner_id: string;
+    storage_key: string;
+    status: string;
+    current_generation: number;
+    canceled_at: Date | null;
+    validated_byte_size: number | null;
+  }> {
+    const newOpId = crypto.randomUUID();
+    const syntheticStorageKey = evRow.storage_key ?? `evidence/${newOpId}`;
+    const retainBytes = BigInt(evRow.byte_size ?? 0);
+    await tx.$executeRaw`
+      INSERT INTO "evidence_upload_operations" (
+        "id",
+        "evidence_id",
+        "owner_id",
+        "project_id",
+        "storage_key",
+        "status",
+        "reserved_bytes",
+        "validated_mime_type",
+        "validated_byte_size",
+        "validated_sha256",
+        "current_generation",
+        "lease_expires_at",
+        "canceled_at",
+        "completed_at",
+        "deleted_at",
+        "created_at",
+        "updated_at"
+      ) VALUES (
+        ${newOpId}::uuid,
+        ${evRow.id}::uuid,
+        ${ownerId}::uuid,
+        ${evRow.project_id}::uuid,
+        ${syntheticStorageKey},
+        'DeletionPending'::"upload_operation_status",
+        ${retainBytes},
+        ${evRow.mime_type},
+        ${evRow.byte_size},
+        ${evRow.sha256},
+        1,
+        NULL,
+        CURRENT_TIMESTAMP,
+        NULL,
+        NULL,
+        CURRENT_TIMESTAMP,
+        CURRENT_TIMESTAMP
+      )
+    `;
+    return {
+      id: newOpId,
+      owner_id: ownerId,
+      storage_key: syntheticStorageKey,
+      status: UploadOperationStatus.DeletionPending,
+      current_generation: 1,
+      canceled_at: new Date(),
+      validated_byte_size: evRow.byte_size,
+    };
+  }
+
+  public async deleteEvidence(
+    actor: AuthenticatedActor | undefined,
+    rawEvidenceId: string,
+    input: DeleteEvidenceDto,
+  ): Promise<DeleteEvidenceResponseDto> {
+    assertAuthorizedDomainActor(actor);
+    const evidenceId = assertValidUuidField('evidenceId', rawEvidenceId).toLowerCase();
+    const expectedProjectId = assertValidUuidField('projectId', input.projectId).toLowerCase();
+    const countFields: Array<readonly [string, number | undefined]> = [
+      ['expectedFindingCount', input.expectedFindingCount],
+      ['expectedObservationCount', input.expectedObservationCount],
+      ['expectedRetestCount', input.expectedRetestCount],
+    ];
+    for (const [field, value] of countFields) {
+      if (value !== undefined && (!Number.isInteger(value) || value < 0)) {
+        throw new RequestValidationException([
+          {
+            field,
+            issues: ['Expected impact counts must be non-negative integers.'],
+          },
+        ]);
+      }
+    }
+
+    // Lock upload operation (when present) before evidence to preserve global lock ordering
+    // with discardUploadOperation and serialize against FindingsService FOR SHARE on evidence.
+    const prepared = await this.prismaService.client.$transaction(async (tx) => {
+      const opRows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          owner_id: string;
+          storage_key: string;
+          status: string;
+          current_generation: number;
+          canceled_at: Date | null;
+          validated_byte_size: number | null;
+        }>
+      >`
+        SELECT
+          "id",
+          "owner_id",
+          "storage_key",
+          "status"::text AS "status",
+          "current_generation",
+          "canceled_at",
+          "validated_byte_size"
+        FROM "evidence_upload_operations"
+        WHERE "evidence_id" = ${evidenceId}::uuid
+        FOR UPDATE
+      `;
+      let opRow = opRows[0] ?? null;
+
+      const evRows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          project_id: string;
+          created_by: string;
+          state: string;
+          storage_key: string | null;
+          provider_file_id: string | null;
+          mime_type: string | null;
+          byte_size: number | null;
+          sha256: string | null;
+          deleted_at: Date | null;
+        }>
+      >`
+        SELECT
+          "id",
+          "project_id",
+          "created_by",
+          "state"::text AS "state",
+          "storage_key",
+          "provider_file_id",
+          "mime_type",
+          "byte_size",
+          "sha256",
+          "deleted_at"
+        FROM "evidence"
+        WHERE "id" = ${evidenceId}::uuid
+        FOR UPDATE
+      `;
+      const evRow = evRows[0];
+      if (!evRow || evRow.created_by !== actor.ownerId || evRow.project_id !== expectedProjectId) {
+        throw new NotFoundException();
+      }
+      if (opRow && opRow.owner_id !== actor.ownerId) {
+        throw new NotFoundException();
+      }
+
+      const impactRows = await tx.$queryRaw<Array<{ cnt: number }>>`
+        SELECT COUNT(DISTINCT "finding_id")::int AS "cnt"
+        FROM "evidence_links"
+        WHERE "evidence_id" = ${evRow.id}::uuid
+          AND "project_id" = ${evRow.project_id}::uuid
+      `;
+      const affectedFindingCount = impactRows[0]?.cnt ?? 0;
+
+      if (evRow.state === EvidenceState.Deleted) {
+        return {
+          alreadyDeleted: true as const,
+          operationId: opRow?.id ?? null,
+          evidenceId: evRow.id,
+          projectId: evRow.project_id,
+          deletedAt: evRow.deleted_at ? evRow.deleted_at.toISOString() : null,
+          affectedFindingCount,
+        };
+      }
+
+      if (evRow.state === EvidenceState.Pending || evRow.state === EvidenceState.Failed) {
+        throw new EvidenceOperationException({
+          status: HttpStatus.CONFLICT,
+          code: 'EVIDENCE_NOT_READY_FOR_DELETION',
+          message: 'Unfinished uploads must be discarded via the upload-discard action.',
+          operationId: opRow?.id,
+          evidenceId: evRow.id,
+          state: evRow.state,
+        });
+      }
+
+      if (evRow.state === EvidenceState.Ready) {
+        if (
+          input.expectedFindingCount === undefined ||
+          input.expectedObservationCount === undefined ||
+          input.expectedRetestCount === undefined
+        ) {
+          throw new RequestValidationException([
+            {
+              field: 'expectedFindingCount',
+              issues: ['Expected impact counts are required to confirm Ready evidence deletion.'],
+            },
+          ]);
+        }
+
+        if (
+          input.expectedFindingCount !== affectedFindingCount ||
+          input.expectedObservationCount !== 0 ||
+          input.expectedRetestCount !== 0
+        ) {
+          throw new EvidenceDeletionImpactConflictException({
+            evidenceId: evRow.id,
+            projectId: evRow.project_id,
+            affectedFindingCount,
+            affectedObservationCount: 0,
+            affectedRetestCount: 0,
+          });
+        }
+
+        const retainBytes = BigInt(opRow?.validated_byte_size ?? evRow.byte_size ?? 0);
+
+        if (opRow) {
+          const nextGeneration = opRow.current_generation + 1;
+          await tx.$executeRaw`
+            UPDATE "evidence_upload_operations"
+            SET
+              "status" = 'DeletionPending'::"upload_operation_status",
+              "canceled_at" = COALESCE("canceled_at", CURRENT_TIMESTAMP),
+              "current_generation" = ${nextGeneration},
+              "lease_expires_at" = NULL,
+              "reserved_bytes" = CASE
+                WHEN "reserved_bytes" > 0 THEN "reserved_bytes"
+                ELSE ${retainBytes}
+              END,
+              "updated_at" = CURRENT_TIMESTAMP
+            WHERE "id" = ${opRow.id}::uuid
+              AND "current_generation" = ${opRow.current_generation}
+          `;
+          opRow = {
+            ...opRow,
+            status: UploadOperationStatus.DeletionPending,
+            current_generation: nextGeneration,
+          };
+        } else {
+          opRow = await this.insertSyntheticDeletionPendingOperation(tx, actor.ownerId, evRow);
+        }
+
+        await tx.$executeRaw`
+          UPDATE "evidence"
+          SET
+            "state" = 'DeletionPending'::"evidence_state",
+            "updated_at" = CURRENT_TIMESTAMP
+          WHERE "id" = ${evRow.id}::uuid
+            AND "state" = 'Ready'
+        `;
+      } else if (!opRow) {
+        opRow = await this.insertSyntheticDeletionPendingOperation(tx, actor.ownerId, evRow);
+      }
+
+      return {
+        alreadyDeleted: false as const,
+        operationId: opRow.id,
+        evidenceId: evRow.id,
+        projectId: evRow.project_id,
+        storageKey: opRow.storage_key,
+        providerFileId: evRow.provider_file_id,
+        expectedGeneration: opRow.current_generation,
+        affectedFindingCount,
+      };
+    });
+
+    if (prepared.alreadyDeleted) {
+      return {
+        operationId: prepared.operationId,
+        evidenceId: prepared.evidenceId,
+        projectId: prepared.projectId,
+        state: 'Deleted',
+        quotaReleased: true,
+        deletedAt: prepared.deletedAt,
+        affectedFindingCount: prepared.affectedFindingCount,
+        affectedObservationCount: 0,
+        affectedRetestCount: 0,
+      };
+    }
+
+    const matchingLocal: LocalInflightAttempt[] = [];
+    for (const entry of this.localInflightAttempts.values()) {
+      if (entry.operationId === prepared.operationId) {
+        entry.abortController.abort();
+        matchingLocal.push(entry);
+      }
+    }
+    if (matchingLocal.length > 0 && this.env.evidenceDiscardAwaitInflightMs > 0) {
+      await Promise.race([
+        Promise.allSettled(matchingLocal.map((m) => m.settledPromise)),
+        new Promise((resolve) => setTimeout(resolve, this.env.evidenceDiscardAwaitInflightMs)),
+      ]);
+    }
+
+    const settled = await this.trySettleDeletionPendingOperation(
+      prepared.operationId,
+      prepared.evidenceId,
+      prepared.storageKey,
+      prepared.expectedGeneration,
+      prepared.providerFileId,
+    );
+
+    return {
+      operationId: settled.operationId,
+      evidenceId: settled.evidenceId,
+      projectId: prepared.projectId,
+      state: settled.state,
+      quotaReleased: settled.quotaReleased,
+      deletedAt: settled.deletedAt,
+      affectedFindingCount: prepared.affectedFindingCount,
+      affectedObservationCount: 0,
+      affectedRetestCount: 0,
+    };
+  }
+
+  private async settleReconciledExistingAttempt(
+    operationId: string,
+    attemptId: string,
+    failureCode: string,
+  ): Promise<void> {
+    // Reconciling an already-stored object (via pre-PUT locate or HTTP 412) proves this retry
+    // attempt did not commit the write. Mark this attempt RejectedNoCommit first, then settle the
+    // sole prior non-RejectedNoCommit attempt as Committed so later deletion can safely proceed
+    // without falsely promoting multiple competing attempts.
+    await this.prismaService.client.$transaction(async (tx) => {
+      await tx.$executeRaw`
+        UPDATE "evidence_upload_attempts"
+        SET
+          "state" = 'RejectedNoCommit'::"upload_attempt_state",
+          "settled_at" = CURRENT_TIMESTAMP,
+          "failure_code" = COALESCE("failure_code", ${failureCode})
+        WHERE "id" = ${attemptId}::uuid
+      `;
+
+      await tx.$executeRaw`
+        UPDATE "evidence_upload_attempts"
+        SET
+          "state" = 'Committed'::"upload_attempt_state",
+          "settled_at" = COALESCE("settled_at", CURRENT_TIMESTAMP)
+        WHERE "operation_id" = ${operationId}::uuid
+          AND "id" <> ${attemptId}::uuid
+          AND "state" IN ('InFlight', 'Uncertain')
+          AND (
+            SELECT COUNT(*)::int
+            FROM "evidence_upload_attempts"
+            WHERE "operation_id" = ${operationId}::uuid
+              AND "state" <> 'RejectedNoCommit'
+          ) = 1
+      `;
+    });
   }
 
   private async canSettleDeletionPendingAttempts(
@@ -1937,7 +2410,8 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
     evidenceId: string,
     storageKey: string,
     expectedGeneration: number,
-  ): Promise<DiscardEvidenceResponseDto> {
+    providerFileId?: string | null,
+  ): Promise<DiscardEvidenceResponseDto & { readonly deletedAt: string | null }> {
     const canSettle = await this.canSettleDeletionPendingAttempts(operationId, storageKey, false);
     if (!canSettle) {
       return {
@@ -1945,10 +2419,33 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
         evidenceId,
         state: 'DeletionPending',
         quotaReleased: false,
+        deletedAt: null,
       };
     }
 
+    let resolvedProviderFileId = providerFileId ?? null;
+    if (providerFileId === undefined) {
+      const evRows = await this.prismaService.client.$queryRaw<
+        Array<{ provider_file_id: string | null }>
+      >`
+        SELECT "provider_file_id"
+        FROM "evidence"
+        WHERE "id" = ${evidenceId}::uuid
+      `;
+      resolvedProviderFileId = evRows[0]?.provider_file_id ?? null;
+    }
+
     try {
+      const tempRemoved = await this.tempManager.removeForOperation(operationId);
+      if (!tempRemoved) {
+        return {
+          operationId,
+          evidenceId,
+          state: 'DeletionPending',
+          quotaReleased: false,
+          deletedAt: null,
+        };
+      }
       await this.storage.delete(storageKey);
       const stillPresent = await this.storage.locate(storageKey);
       if (stillPresent !== null) {
@@ -1957,7 +2454,21 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           evidenceId,
           state: 'DeletionPending',
           quotaReleased: false,
+          deletedAt: null,
         };
+      }
+      if (resolvedProviderFileId && resolvedProviderFileId !== storageKey) {
+        await this.storage.delete(resolvedProviderFileId);
+        const providerStillPresent = await this.storage.locate(resolvedProviderFileId);
+        if (providerStillPresent !== null) {
+          return {
+            operationId,
+            evidenceId,
+            state: 'DeletionPending',
+            quotaReleased: false,
+            deletedAt: null,
+          };
+        }
       }
     } catch {
       return {
@@ -1965,30 +2476,34 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
         evidenceId,
         state: 'DeletionPending',
         quotaReleased: false,
+        deletedAt: null,
       };
     }
 
-    const didSettle = await this.prismaService.client.$transaction(async (tx) => {
+    const settledOutcome = await this.prismaService.client.$transaction(async (tx) => {
       const lockedOps = await tx.$queryRaw<
-        Array<{ status: string; current_generation: number }>
+        Array<{ status: string; current_generation: number; deleted_at: Date | null }>
       >`
-        SELECT "status"::text AS "status", "current_generation"
+        SELECT "status"::text AS "status", "current_generation", "deleted_at"
         FROM "evidence_upload_operations"
         WHERE "id" = ${operationId}::uuid
         FOR UPDATE
       `;
       const lockedOp = lockedOps[0];
       if (!lockedOp) {
-        return false;
+        return { settled: false as const, deletedAt: null };
       }
       if (lockedOp.status === UploadOperationStatus.Deleted) {
-        return true;
+        return {
+          settled: true as const,
+          deletedAt: lockedOp.deleted_at ? lockedOp.deleted_at.toISOString() : null,
+        };
       }
       if (
         lockedOp.status !== UploadOperationStatus.DeletionPending ||
         lockedOp.current_generation !== expectedGeneration
       ) {
-        return false;
+        return { settled: false as const, deletedAt: null };
       }
 
       const remainingUnsettled = await tx.$queryRaw<Array<{ cnt: number }>>`
@@ -1998,14 +2513,15 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           AND "state" IN ('InFlight', 'Uncertain')
       `;
       if ((remainingUnsettled[0]?.cnt ?? 0) > 0) {
-        return false;
+        return { settled: false as const, deletedAt: null };
       }
 
-      await tx.$executeRaw`
+      const deletedRows = await tx.$queryRaw<Array<{ deleted_at: Date }>>`
         UPDATE "evidence"
         SET
           "state" = 'Deleted'::"evidence_state",
           "deleted_at" = COALESCE("deleted_at", CURRENT_TIMESTAMP),
+          "session_id" = NULL,
           "title" = NULL,
           "description" = NULL,
           "source_label" = NULL,
@@ -2026,6 +2542,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           "pixel_height" = NULL,
           "updated_at" = CURRENT_TIMESTAMP
         WHERE "id" = ${evidenceId}::uuid
+        RETURNING "deleted_at"
       `;
 
       await tx.$executeRaw`
@@ -2033,6 +2550,10 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
         SET
           "status" = 'Deleted'::"upload_operation_status",
           "deleted_at" = COALESCE("deleted_at", CURRENT_TIMESTAMP),
+          "completed_at" = NULL,
+          "validated_sha256" = NULL,
+          "validated_byte_size" = NULL,
+          "validated_mime_type" = NULL,
           "reserved_bytes" = 0,
           "lease_expires_at" = NULL,
           "updated_at" = CURRENT_TIMESTAMP
@@ -2040,15 +2561,19 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           AND "current_generation" = ${expectedGeneration}
       `;
 
-      return true;
+      return {
+        settled: true as const,
+        deletedAt: deletedRows[0]?.deleted_at ? deletedRows[0].deleted_at.toISOString() : null,
+      };
     });
 
-    if (!didSettle) {
+    if (!settledOutcome.settled) {
       return {
         operationId,
         evidenceId,
         state: 'DeletionPending',
         quotaReleased: false,
+        deletedAt: null,
       };
     }
 
@@ -2057,6 +2582,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
       evidenceId,
       state: 'Deleted',
       quotaReleased: true,
+      deletedAt: settledOutcome.deletedAt,
     };
   }
 
@@ -2629,6 +3155,12 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
               WHERE "operation_id" = ${op.id}::uuid
                 AND "generation" <= ${op.current_generation}
                 AND "state" IN ('InFlight', 'Uncertain')
+                AND (
+                  SELECT COUNT(*)::int
+                  FROM "evidence_upload_attempts"
+                  WHERE "operation_id" = ${op.id}::uuid
+                    AND "state" <> 'RejectedNoCommit'
+                ) = 1
             `;
 
             await tx.evidence.update({

@@ -7,7 +7,12 @@ import {
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
-import type { EvidenceStoragePort, PutOnceOptions, StoredFile } from './evidence-storage.port';
+import type {
+  EvidenceStoragePort,
+  LocateOptions,
+  PutOnceOptions,
+  StoredFile,
+} from './evidence-storage.port';
 
 export class StoragePreconditionFailedError extends Error {
   constructor(message = 'Object already exists at conditional storage key.') {
@@ -170,13 +175,14 @@ export class R2EvidenceStorageAdapter implements EvidenceStoragePort {
     }
   }
 
-  public async locate(storageKey: string): Promise<StoredFile | null> {
+  public async locate(storageKey: string, options?: LocateOptions): Promise<StoredFile | null> {
     try {
       const response = await this.client.send(
         new HeadObjectCommand({
           Bucket: this.bucket,
           Key: storageKey,
         }),
+        options?.signal ? { abortSignal: options.signal } : undefined,
       );
 
       const rawSha = response.Metadata?.sha256?.trim() ?? '';

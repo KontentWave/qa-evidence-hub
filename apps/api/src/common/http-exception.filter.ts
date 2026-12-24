@@ -68,6 +68,26 @@ export class FindingSubmissionConflictException extends ConflictException {
   }
 }
 
+export const DELETION_IMPACT_CHANGED_CODE = 'DELETION_IMPACT_CHANGED';
+
+export interface EvidenceDeletionImpactConflictOptions {
+  readonly evidenceId: string;
+  readonly projectId: string;
+  readonly affectedFindingCount: number;
+  readonly affectedObservationCount: number;
+  readonly affectedRetestCount: number;
+}
+
+export class EvidenceDeletionImpactConflictException extends ConflictException {
+  public readonly code = DELETION_IMPACT_CHANGED_CODE;
+  public readonly details: EvidenceDeletionImpactConflictOptions;
+
+  constructor(options: EvidenceDeletionImpactConflictOptions) {
+    super('Evidence deletion impact changed since confirmation was opened. Review updated counts and confirm again.');
+    this.details = options;
+  }
+}
+
 function mapStatusToErrorCode(status: number): { code: string; fallbackMessage: string } {
   switch (status) {
     case HttpStatus.BAD_REQUEST:
@@ -147,6 +167,20 @@ export class HttpExceptionFilter implements ExceptionFilter {
         message: exception.safeMessage,
       };
       response.status(HttpStatus.CONFLICT).json(body);
+      return;
+    }
+
+    if (exception instanceof EvidenceDeletionImpactConflictException) {
+      response.status(HttpStatus.CONFLICT).json({
+        code: exception.code,
+        message:
+          'Affected finding links changed before deletion was confirmed. Review the refreshed impact counts and confirm again.',
+        evidenceId: exception.details.evidenceId,
+        projectId: exception.details.projectId,
+        affectedFindingCount: exception.details.affectedFindingCount,
+        affectedObservationCount: exception.details.affectedObservationCount,
+        affectedRetestCount: exception.details.affectedRetestCount,
+      });
       return;
     }
 

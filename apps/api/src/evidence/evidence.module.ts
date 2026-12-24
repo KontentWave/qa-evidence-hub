@@ -16,6 +16,7 @@ import { R2EvidenceStorageAdapter } from './r2-evidence-storage.adapter';
 export class EvidenceModule {
   public static register(env: ApiEnv, options?: EvidenceModuleOptions): DynamicModule {
     return {
+      global: true,
       module: EvidenceModule,
       controllers: [EvidenceController],
       providers: [

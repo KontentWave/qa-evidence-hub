@@ -219,3 +219,109 @@ export class DiscardEvidenceResponseDto {
   @ApiProperty()
   public quotaReleased!: boolean;
 }
+
+export class EvidenceDeletionImpactDto {
+  @ApiProperty({ format: 'uuid' })
+  public evidenceId!: string;
+
+  @ApiProperty({ format: 'uuid' })
+  public projectId!: string;
+
+  @ApiProperty({ enum: ['Ready', 'DeletionPending', 'Deleted'] })
+  public state!: 'Ready' | 'DeletionPending' | 'Deleted';
+
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description: 'Evidence title/caption before deletion; null once Deleted',
+  })
+  public title!: string | null;
+
+  @ApiProperty({ minimum: 0 })
+  public affectedFindingCount!: number;
+
+  @ApiProperty({ minimum: 0, description: 'Zero in S1 (observations are deferred to S2)' })
+  public affectedObservationCount!: number;
+
+  @ApiProperty({ minimum: 0, description: 'Zero in S1 (retests are deferred to S2)' })
+  public affectedRetestCount!: number;
+
+  @ApiProperty({
+    description: 'True when Ready (initial delete) or DeletionPending (retry incomplete deletion)',
+  })
+  public canDelete!: boolean;
+
+  @ApiProperty({ type: String, format: 'date-time', nullable: true })
+  public deletedAt!: string | null;
+}
+
+export class DeleteEvidenceDto {
+  @ApiProperty({
+    format: 'uuid',
+    description: 'Expected parent project ID for the evidence item being deleted',
+  })
+  @IsUUID()
+  public projectId!: string;
+
+  @ApiPropertyOptional({
+    type: Number,
+    minimum: 0,
+    description:
+      'Distinct affected finding count shown before confirmation (required when deleting Ready evidence; optional when retrying DeletionPending)',
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  public expectedFindingCount?: number;
+
+  @ApiPropertyOptional({
+    type: Number,
+    minimum: 0,
+    description:
+      'Distinct affected observation count shown before confirmation (0 in S1; required for Ready evidence)',
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  public expectedObservationCount?: number;
+
+  @ApiPropertyOptional({
+    type: Number,
+    minimum: 0,
+    description:
+      'Distinct affected retest count shown before confirmation (0 in S1; required for Ready evidence)',
+  })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  public expectedRetestCount?: number;
+}
+
+export class DeleteEvidenceResponseDto {
+  @ApiProperty({ type: String, format: 'uuid', nullable: true })
+  public operationId!: string | null;
+
+  @ApiProperty({ format: 'uuid' })
+  public evidenceId!: string;
+
+  @ApiProperty({ format: 'uuid' })
+  public projectId!: string;
+
+  @ApiProperty({ enum: ['DeletionPending', 'Deleted'] })
+  public state!: 'DeletionPending' | 'Deleted';
+
+  @ApiProperty()
+  public quotaReleased!: boolean;
+
+  @ApiProperty({ type: String, format: 'date-time', nullable: true })
+  public deletedAt!: string | null;
+
+  @ApiProperty({ minimum: 0 })
+  public affectedFindingCount!: number;
+
+  @ApiProperty({ minimum: 0 })
+  public affectedObservationCount!: number;
+
+  @ApiProperty({ minimum: 0 })
+  public affectedRetestCount!: number;
+}
