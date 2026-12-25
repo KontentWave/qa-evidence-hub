@@ -1630,4 +1630,181 @@ describe('evidence-upload-recovery integration (P1-05 AC02 & AC07)', () => {
       await otherInstance.close();
     }
   });
+
+  it('pre-write locate failure on retry marks only that attempt RejectedNoCommit, preserves earlier Uncertain attempts and newer generations, and never auto-clears Uncertain writes on empty lookup or force flag', async () => {
+    const { jar, csrfToken, ownerId, projectId } = await setupAuthenticatedProject();
+    const storage = app.get<FakeEvidenceStorageAdapter>(EVIDENCE_STORAGE_PORT);
+    // Part A: Original Uncertain write whose object is absent -> retry fails pre-write locate ->
+    // Attempt 1 stays Uncertain with quota reserved; Attempt 2 is RejectedNoCommit; lease released promptly;
+    // forceSettleOrphaned + elapsed time + empty locate NEVER clear Attempt 1.
+    storage.injectFault({
+      onPutOnce: async () => {
+        throw new StorageUncertainWriteError('simulated dropped connection without commit');
+      },
+    });
+    const uncertainRes = await request(app.getHttpServer())
+      .post('/api/v1/evidence')
+      .set('Origin', APP_ORIGIN)
+      .set('Cookie', cookieHeader(jar))
+      .set('X-CSRF-Token', csrfToken)
+      .field('projectId', projectId)
+      .field('title', 'Uncertain absent object')
+      .attach('file', validPng, { filename: 'absent.png', contentType: 'image/png' });
+    expect(uncertainRes.status).toBe(503);
+    const uncertainOpId = uncertainRes.body.operationId as string;
+
+    storage.injectFault({ failNextLocate: 1 });
+    const failedLookup = await request(app.getHttpServer())
+      .post(`/api/v1/evidence/operations/${uncertainOpId}/retry`)
+      .set('Origin', APP_ORIGIN)
+      .set('Cookie', cookieHeader(jar))
+      .set('X-CSRF-Token', csrfToken)
+      .attach('file', validPng, { filename: 'absent.png', contentType: 'image/png' });
+    expect(failedLookup.status).toBe(503);
+    expect(failedLookup.body.code).toBe('STORAGE_UNAVAILABLE');
+
+    const uncertainAttempts = await pgClient.query<{
+      generation: number;
+      state: string;
+      failure_code: string | null;
+    }>(
+      `SELECT "generation", "state"::text AS "state", "failure_code"
+       FROM "evidence_upload_attempts"
+       WHERE "operation_id" = $1::uuid
+       ORDER BY "generation" ASC;`,
+      [uncertainOpId],
+    );
+    expect(uncertainAttempts.rows).toEqual([
+      { generation: 1, state: 'Uncertain', failure_code: 'UNCERTAIN_WRITE' },
+      { generation: 2, state: 'RejectedNoCommit', failure_code: 'PRE_WRITE_LOOKUP_FAILED' },
+    ]);
+
+    const uncertainOp = await pgClient.query<{
+      lease_expires_at: Date | null;
+      reserved_bytes: string;
+    }>(
+      `SELECT "lease_expires_at", "reserved_bytes"::text AS "reserved_bytes"
+       FROM "evidence_upload_operations"
+       WHERE "id" = $1::uuid;`,
+      [uncertainOpId],
+    );
+    expect(uncertainOp.rows[0]!.lease_expires_at).toBeNull();
+    expect(Number(uncertainOp.rows[0]!.reserved_bytes)).toBe(validPng.length);
+
+    // Advance settle_after into the past and run reconcile with forceSettleOrphaned -> MUST remain deferred!
+    await pgClient.query(
+      `UPDATE "evidence_upload_attempts"
+       SET "settle_after" = CURRENT_TIMESTAMP - interval '1 hour'
+       WHERE "operation_id" = $1::uuid;`,
+      [uncertainOpId],
+    );
+    const actor = {
+      ownerId,
+      sessionId: 'uncertain-force-check',
+      loginIdentifier: OWNER_LOGIN,
+      timezone: 'Europe/Bratislava',
+    };
+    const forcedReconcile = await app.get(EvidenceService).reconcileUnresolvedOperations(actor, {
+      operationId: uncertainOpId,
+      forceSettleOrphaned: true,
+    });
+    expect(forcedReconcile.deferredUncertain).toContain(uncertainOpId);
+    expect(forcedReconcile.releasedDormantFailed).not.toContain(uncertainOpId);
+
+    // Part B: Newer-generation preservation when an older retry's pre-write locate fails after lease expiry!
+    storage.injectFault({
+      onPutOnce: async () => {
+        throw new StorageProviderRejectedError('definitive reject before newer-gen test');
+      },
+    });
+    const rejRes = await request(app.getHttpServer())
+      .post('/api/v1/evidence')
+      .set('Origin', APP_ORIGIN)
+      .set('Cookie', cookieHeader(jar))
+      .set('X-CSRF-Token', csrfToken)
+      .field('projectId', projectId)
+      .field('title', 'Newer gen preservation')
+      .attach('file', validPng, { filename: 'gen.png', contentType: 'image/png' });
+    expect(rejRes.status).toBe(503);
+    const genOpId = rejRes.body.operationId as string;
+
+    const origLocate = storage.locate.bind(storage);
+    let notifyGen2Locate!: () => void;
+    const gen2LocateReached = new Promise<void>((resolve) => {
+      notifyGen2Locate = resolve;
+    });
+    let releaseGen2Locate!: () => void;
+    const gen2LocateGate = new Promise<void>((resolve) => {
+      releaseGen2Locate = resolve;
+    });
+    let interceptedGen2 = false;
+    storage.locate = async (key, opts) => {
+      if (!interceptedGen2 && key === `evidence/${genOpId}`) {
+        interceptedGen2 = true;
+        notifyGen2Locate();
+        await gen2LocateGate;
+        throw new StorageUncertainWriteError('late pre-write locate failure for generation 2');
+      }
+      return origLocate(key, opts);
+    };
+
+    try {
+      const gen2Promise = request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${genOpId}/retry`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .attach('file', validPng, { filename: 'gen.png', contentType: 'image/png' })
+        .then((res) => res);
+
+      await gen2LocateReached;
+
+      // Expire gen 2's lease so gen 3 can take over and complete to Ready while gen 2 is still paused in locate!
+      await pgClient.query(
+        `UPDATE "evidence_upload_operations"
+         SET "lease_expires_at" = CURRENT_TIMESTAMP - interval '1 minute'
+         WHERE "id" = $1::uuid;`,
+        [genOpId],
+      );
+
+      const gen3Res = await request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${genOpId}/retry`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .attach('file', validPng, { filename: 'gen.png', contentType: 'image/png' });
+      expect(gen3Res.status).toBe(200);
+      expect(gen3Res.body.state).toBe('Ready');
+
+      // Now release gen 2's failed locate -> MUST NOT clobber gen 3's Completed/Ready state or generation!
+      releaseGen2Locate();
+      const gen2Res = await gen2Promise;
+      expect(gen2Res.status).toBe(503);
+      expect(gen2Res.body.code).toBe('STORAGE_UNAVAILABLE');
+
+      const finalOp = await pgClient.query<{ status: string; current_generation: number }>(
+        `SELECT "status"::text AS "status", "current_generation"
+         FROM "evidence_upload_operations"
+         WHERE "id" = $1::uuid;`,
+        [genOpId],
+      );
+      expect(finalOp.rows[0]).toEqual({ status: 'Completed', current_generation: 3 });
+
+      const finalAttempts = await pgClient.query<{ generation: number; state: string }>(
+        `SELECT "generation", "state"::text AS "state"
+         FROM "evidence_upload_attempts"
+         WHERE "operation_id" = $1::uuid
+         ORDER BY "generation" ASC;`,
+        [genOpId],
+      );
+      expect(finalAttempts.rows).toEqual([
+        { generation: 1, state: 'RejectedNoCommit' },
+        { generation: 2, state: 'RejectedNoCommit' },
+        { generation: 3, state: 'Committed' },
+      ]);
+    } finally {
+      releaseGen2Locate();
+      storage.locate = origLocate;
+    }
+  });
 });

@@ -119,6 +119,7 @@ test('isolates two concurrent TEST_RUN_ID instances, resets clean state, and tea
         '20261215000000_findings_and_evidence_links',
         '20261218000000_finding_submission_idempotency',
         '20261224000000_ready_evidence_deletion',
+        '20261225000000_evidence_staging_leases',
       ],
     );
   } finally {

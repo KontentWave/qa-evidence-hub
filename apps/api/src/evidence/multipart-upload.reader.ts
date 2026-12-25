@@ -29,6 +29,9 @@ export interface ReadMultipartOptions {
   readonly maxFileBytes: number;
   readonly maxReservedBytes: number;
   readonly operationId?: string;
+  readonly beforeCreateFile?: (tempFilePath: string) => Promise<fsPromises.FileHandle>;
+  readonly abortSignal?: AbortSignal;
+  readonly abortError?: () => Error;
 }
 
 export type ProtectedOperationIdsResolver = () => Promise<ReadonlySet<string>>;
@@ -133,8 +136,38 @@ export class TempUploadManager {
     return removed;
   }
 
+  public hasActiveFilesForOperation(operationId: string): boolean {
+    const targetOpLower = operationId.toLowerCase();
+    for (const activePath of this.activeFilePaths) {
+      const match = STAGED_OPERATION_TEMP_FILE_REGEX.exec(path.basename(activePath));
+      if (match && match[1]!.toLowerCase() === targetOpLower) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public async hasFilesForOperation(operationId: string): Promise<boolean> {
+    await this.ensurePrivateDir();
+    const targetOpLower = operationId.toLowerCase();
+    const entries = await fsPromises.readdir(this.tempDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile()) {
+        continue;
+      }
+      const match = STAGED_OPERATION_TEMP_FILE_REGEX.exec(entry.name);
+      if (match && match[1]!.toLowerCase() === targetOpLower) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   public async removeForOperation(operationId: string): Promise<boolean> {
     await this.ensurePrivateDir();
+    if (this.hasActiveFilesForOperation(operationId)) {
+      return false;
+    }
     const targetOpLower = operationId.toLowerCase();
     const entries = await fsPromises.readdir(this.tempDir, { withFileTypes: true });
     for (const entry of entries) {
@@ -151,17 +184,7 @@ export class TempUploadManager {
       }
       await fsPromises.rm(target, { force: true });
     }
-    const remaining = await fsPromises.readdir(this.tempDir, { withFileTypes: true });
-    for (const entry of remaining) {
-      if (!entry.isFile()) {
-        continue;
-      }
-      const match = STAGED_OPERATION_TEMP_FILE_REGEX.exec(entry.name);
-      if (match && match[1]!.toLowerCase() === targetOpLower) {
-        return false;
-      }
-    }
-    return true;
+    return !(await this.hasFilesForOperation(operationId));
   }
 
   public tryIncrementActiveBytes(delta: number): boolean {
@@ -199,7 +222,6 @@ export async function readSingleFileMultipartRequest(
     ? `upload-${options.operationId.toLowerCase()}-${crypto.randomUUID()}.part`
     : `upload-${crypto.randomUUID()}.part`;
   const tempFilePath = path.join(tempManager.directoryPath, tempFileName);
-  tempManager.registerActiveFile(tempFilePath);
 
   const fields = new Map<string, string[]>();
   let fileCount = 0;
@@ -208,8 +230,10 @@ export async function readSingleFileMultipartRequest(
   let bytesTrackedInTempManager = 0;
   let fileBytesWritten = 0;
   let cleanedUp = false;
+  let activeFileRegistered = false;
   let writeStream: fs.WriteStream | null = null;
   let writeDonePromise: Promise<void> | null = null;
+  let fileSetupPromise: Promise<void> | null = null;
   let failureError: Error | null = null;
 
   const cleanup = async (): Promise<void> => {
@@ -218,6 +242,9 @@ export async function readSingleFileMultipartRequest(
     }
     cleanedUp = true;
     try {
+      if (fileSetupPromise) {
+        await fileSetupPromise.catch(() => undefined);
+      }
       if (writeStream && !writeStream.destroyed) {
         writeStream.destroy();
       }
@@ -226,7 +253,10 @@ export async function readSingleFileMultipartRequest(
       }
       await fsPromises.rm(tempFilePath, { force: true }).catch(() => undefined);
     } finally {
-      tempManager.unregisterActiveFile(tempFilePath);
+      if (activeFileRegistered) {
+        tempManager.unregisterActiveFile(tempFilePath);
+        activeFileRegistered = false;
+      }
       if (bytesTrackedInTempManager > 0) {
         tempManager.releaseActiveBytes(bytesTrackedInTempManager);
         bytesTrackedInTempManager = 0;
@@ -257,6 +287,21 @@ export async function readSingleFileMultipartRequest(
       }
     };
 
+    if (options.abortSignal?.aborted) {
+      recordFailureOnce(
+        options.abortError?.() ??
+          new EvidenceOperationException({
+            status: HttpStatus.CONFLICT,
+            code: 'OPERATION_NOT_RETRYABLE',
+            message: 'Canceled or deleted upload operations cannot be retried.',
+            operationId: options.operationId,
+          }),
+      );
+      req.resume();
+      reject(failureError!);
+      return;
+    }
+
     const busboy = Busboy({
       headers: req.headers,
       limits: {
@@ -281,13 +326,49 @@ export async function readSingleFileMultipartRequest(
       }
     };
 
+    const onAbortSignal = () => {
+      recordFailureOnce(
+        options.abortError?.() ??
+          new EvidenceOperationException({
+            status: HttpStatus.CONFLICT,
+            code: 'OPERATION_NOT_RETRYABLE',
+            message: 'Canceled or deleted upload operations cannot be retried.',
+            operationId: options.operationId,
+          }),
+      );
+      req.unpipe(busboy);
+      if (writeStream && !writeStream.destroyed) {
+        writeStream.destroy();
+      }
+      busboy.destroy();
+      finishReject(failureError!);
+      req.resume();
+    };
+
     const offListeners = () => {
       req.off('aborted', onRequestAborted);
       req.off('close', onRequestClose);
+      options.abortSignal?.removeEventListener('abort', onAbortSignal);
     };
+
+    busboy.on('error', () => {
+      recordFailureOnce(
+        new RequestValidationException([
+          {
+            field: 'file',
+            issues: ['Malformed multipart/form-data payload.'],
+          },
+        ]),
+      );
+      req.resume();
+      finishResolve();
+    });
 
     req.on('aborted', onRequestAborted);
     req.on('close', onRequestClose);
+    if (options.abortSignal) {
+      options.abortSignal.addEventListener('abort', onAbortSignal, { once: true });
+    }
 
     busboy.on('fieldsLimit', () => {
       recordFailureOnce(
@@ -339,47 +420,15 @@ export async function readSingleFileMultipartRequest(
       fields.set(name, list);
     });
 
-    busboy.on('file', (fieldName: string, fileStream, info) => {
-      fileCount += 1;
-      if (fieldName !== 'file' || fileCount > 1 || failureError) {
-        if (fieldName !== 'file') {
-          recordFailureOnce(
-            new RequestValidationException([
-              {
-                field: fieldName,
-                issues: [`Property "${fieldName}" is not permitted.`],
-              },
-            ]),
-          );
-        } else if (fileCount > 1) {
-          recordFailureOnce(
-            new RequestValidationException([
-              {
-                field: 'file',
-                issues: ['Only one file may be uploaded per submission.'],
-              },
-            ]),
-          );
-        }
-        fileStream.resume();
-        return;
-      }
-
-      originalFilename = sanitizeOriginalFilename(info.filename);
-      declaredMimeType = info.mimeType ?? null;
-
-      const ws = fs.createWriteStream(tempFilePath, { flags: 'wx', mode: 0o600 });
+    const attachWriteStream = (
+      ws: fs.WriteStream,
+      fileStream: NodeJS.ReadableStream,
+    ): void => {
       writeStream = ws;
       writeDonePromise = new Promise<void>((resWs, rejWs) => {
         ws.on('finish', () => resWs());
         ws.on('close', () => resWs());
         ws.on('error', (err) => rejWs(err));
-      });
-
-      fileStream.on('limit', () => {
-        recordFailureOnce(new PayloadTooLargeException());
-        ws.end();
-        fileStream.resume();
       });
 
       fileStream.on('data', (chunk: Buffer) => {
@@ -431,7 +480,56 @@ export async function readSingleFileMultipartRequest(
         ws.end();
       });
 
+      const readableLike = fileStream as NodeJS.ReadableStream & {
+        readableEnded?: boolean;
+        destroyed?: boolean;
+      };
+      if (readableLike.readableEnded || readableLike.destroyed) {
+        ws.end();
+      }
+    };
+
+    busboy.on('file', (fieldName: string, fileStream, info) => {
+      fileCount += 1;
+      if (fieldName !== 'file' || fileCount > 1 || failureError) {
+        if (fieldName !== 'file') {
+          recordFailureOnce(
+            new RequestValidationException([
+              {
+                field: fieldName,
+                issues: [`Property "${fieldName}" is not permitted.`],
+              },
+            ]),
+          );
+        } else if (fileCount > 1) {
+          recordFailureOnce(
+            new RequestValidationException([
+              {
+                field: 'file',
+                issues: ['Only one file may be uploaded per submission.'],
+              },
+            ]),
+          );
+        }
+        fileStream.resume();
+        return;
+      }
+
+      originalFilename = sanitizeOriginalFilename(info.filename);
+      declaredMimeType = info.mimeType ?? null;
+
+      let limitHit = false;
+      let streamError = false;
+      fileStream.on('limit', () => {
+        limitHit = true;
+        recordFailureOnce(new PayloadTooLargeException());
+        if (writeStream) {
+          writeStream.end();
+        }
+        fileStream.resume();
+      });
       fileStream.on('error', () => {
+        streamError = true;
         recordFailureOnce(
           new RequestValidationException([
             {
@@ -440,21 +538,61 @@ export async function readSingleFileMultipartRequest(
             },
           ]),
         );
-        ws.destroy();
+        if (writeStream) {
+          writeStream.destroy();
+        }
       });
-    });
 
-    busboy.on('error', () => {
-      recordFailureOnce(
-        new RequestValidationException([
-          {
-            field: 'file',
-            issues: ['Malformed multipart/form-data payload.'],
-          },
-        ]),
-      );
-      req.resume();
-      finishResolve();
+      if (!options.beforeCreateFile) {
+        tempManager.registerActiveFile(tempFilePath);
+        activeFileRegistered = true;
+        const ws = fs.createWriteStream(tempFilePath, { flags: 'wx', mode: 0o600 });
+        attachWriteStream(ws, fileStream);
+        return;
+      }
+
+      fileStream.pause();
+      req.pause();
+
+      fileSetupPromise = (async () => {
+        let fh: fsPromises.FileHandle | null = null;
+        try {
+          if (failureError || cleanedUp || options.abortSignal?.aborted) {
+            fileStream.resume();
+            req.resume();
+            return;
+          }
+          tempManager.registerActiveFile(tempFilePath);
+          activeFileRegistered = true;
+          fh = await options.beforeCreateFile!(tempFilePath);
+          if (failureError || cleanedUp || limitHit || streamError || options.abortSignal?.aborted) {
+            await fh.close().catch(() => undefined);
+            fh = null;
+            await fsPromises.rm(tempFilePath, { force: true }).catch(() => undefined);
+            fileStream.resume();
+            req.resume();
+            return;
+          }
+          const ws = fh.createWriteStream({ autoClose: true });
+          fh = null;
+          attachWriteStream(ws, fileStream);
+          req.resume();
+          fileStream.resume();
+        } catch (err: unknown) {
+          if (fh) {
+            await fh.close().catch(() => undefined);
+            await fsPromises.rm(tempFilePath, { force: true }).catch(() => undefined);
+          }
+          recordFailureOnce(
+            err instanceof Error ? err : new Error('Failed to stage temporary upload file.'),
+          );
+          req.unpipe(busboy);
+          busboy.destroy();
+          finishReject(failureError!);
+          fileStream.resume();
+          req.resume();
+        }
+      })();
     });
 
     busboy.on('close', () => {
@@ -466,6 +604,10 @@ export async function readSingleFileMultipartRequest(
     await cleanup();
     throw err;
   });
+
+  if (fileSetupPromise) {
+    await fileSetupPromise;
+  }
 
   if (writeDonePromise) {
     try {

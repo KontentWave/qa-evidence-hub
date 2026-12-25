@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { NotFoundException } from '@nestjs/common';
@@ -108,7 +109,7 @@ describe('evidence-deletion integration (P1-07 AC08/AC07)', () => {
   const read = (session: AuthSession, url: string) =>
     request(server()).get(url).set('Cookie', cookieHeader(session.jar));
 
-  function buildEnv() {
+  function buildEnv(extra: Record<string, string> = {}) {
     return validateApiEnv({
       NODE_ENV: 'test',
       PORT: '0',
@@ -120,11 +121,12 @@ describe('evidence-deletion integration (P1-07 AC08/AC07)', () => {
       EVIDENCE_TEMP_DIR: tempDir,
       AUTH_LOGIN_IP_LIMIT: '1000',
       AUTH_LOGIN_ACCOUNT_LIMIT: '1000',
+      ...extra,
     });
   }
 
-  async function bootApp(): Promise<NestExpressApplication> {
-    const env = buildEnv();
+  async function bootApp(extra: Record<string, string> = {}): Promise<NestExpressApplication> {
+    const env = buildEnv(extra);
     const moduleRef = await Test.createTestingModule({
       imports: [AppModule.register(env)],
     }).compile();
@@ -868,5 +870,815 @@ describe('evidence-deletion integration (P1-07 AC08/AC07)', () => {
     expect(findingAfter.body.status).toBe('Open');
     expect(findingAfter.body.evidenceLinks[0].evidence.state).toBe('Deleted');
     expect(findingAfter.body.evidenceLinks[0].evidence.title).toBeNull();
+  });
+
+  it('recovers from a failed pre-write locate on retry after a definitively rejected upload without deadlocking deletion or reconciliation', async () => {
+    const { projectId, sessionId } = await createProjectAndSession(ownerA, 'PreWriteLookupRejected');
+
+    // 1. Definitively rejected initial upload (Attempt 1 -> RejectedNoCommit, quota released).
+    storage.injectFault({ failNextPutOnce: 1 });
+    const firstRes = await mutate(ownerA, request(server()).post('/api/v1/evidence'))
+      .field('projectId', projectId)
+      .field('sessionId', sessionId)
+      .field('title', 'Sensitive rejected-then-lookup-failed shot')
+      .field('description', 'Secret QA description')
+      .attach('file', pngBytes, { filename: 'secret-shot.png', contentType: 'image/png' });
+    expect(firstRes.status).toBe(503);
+    const operationId = firstRes.body.operationId as string;
+    const evidenceId = firstRes.body.evidenceId as string;
+    const storageKey = `evidence/${operationId}`;
+    expect(await storage.locate(storageKey)).toBeNull();
+
+    // 2. Retry fails during pre-write storage.locate before any PUT is issued.
+    storage.injectFault({ failNextLocate: 1 });
+    const failedLocateRetry = await mutate(
+      ownerA,
+      request(server()).post(`/api/v1/evidence/operations/${operationId}/retry`),
+    ).attach('file', pngBytes, { filename: 'secret-shot.png', contentType: 'image/png' });
+
+    expect(failedLocateRetry.status).toBe(503);
+    expect(failedLocateRetry.body.code).toBe('STORAGE_UNAVAILABLE');
+    expect(failedLocateRetry.body.operationId).toBe(operationId);
+    expect(failedLocateRetry.body.evidenceId).toBe(evidenceId);
+
+    // Attempt 2 must be recorded as RejectedNoCommit (never stranded InFlight) and lease cleared immediately.
+    const attemptsAfterLookupFail = await pgClient.query<{ generation: number; state: string }>(
+      `SELECT "generation", "state"::text AS "state"
+       FROM "evidence_upload_attempts"
+       WHERE "operation_id" = $1::uuid
+       ORDER BY "generation" ASC`,
+      [operationId],
+    );
+    expect(attemptsAfterLookupFail.rows).toEqual([
+      { generation: 1, state: 'RejectedNoCommit' },
+      { generation: 2, state: 'RejectedNoCommit' },
+    ]);
+
+    const opAfterLookupFail = await pgClient.query<{
+      status: string;
+      lease_expires_at: Date | null;
+      reserved_bytes: string;
+    }>(
+      `SELECT "status"::text AS "status", "lease_expires_at", "reserved_bytes"::text AS "reserved_bytes"
+       FROM "evidence_upload_operations"
+       WHERE "id" = $1::uuid`,
+      [operationId],
+    );
+    expect(opAfterLookupFail.rows[0]!.status).toBe('Failed');
+    expect(opAfterLookupFail.rows[0]!.lease_expires_at).toBeNull();
+    expect(Number(opAfterLookupFail.rows[0]!.reserved_bytes)).toBe(0);
+
+    // 3. Immediate retry (without waiting for lease expiry!) recovers the same screenshot to Ready.
+    const recoveryRetry = await mutate(
+      ownerA,
+      request(server()).post(`/api/v1/evidence/operations/${operationId}/retry`),
+    ).attach('file', pngBytes, { filename: 'secret-shot.png', contentType: 'image/png' });
+    expect(recoveryRetry.status).toBe(200);
+    expect(recoveryRetry.body.id).toBe(evidenceId);
+    expect(recoveryRetry.body.state).toBe('Ready');
+    expect(await queryOwnerQuotaUsedBytes()).toBe(pngBytes.length);
+
+    // 4. Link finding and delete: must settle to Deleted cleanly (not stuck in DeletionPending!).
+    const findingId = await createFinding(ownerA, projectId, sessionId, 'PreWrite Lookup Finding', [
+      evidenceId,
+    ]);
+    const deleteRes = await mutate(
+      ownerA,
+      request(server()).post(`/api/v1/evidence/${evidenceId}/delete`),
+    ).send({
+      projectId,
+      expectedFindingCount: 1,
+      expectedObservationCount: 0,
+      expectedRetestCount: 0,
+    });
+    expect(deleteRes.status).toBe(200);
+    expect(deleteRes.body.state).toBe('Deleted');
+    expect(deleteRes.body.quotaReleased).toBe(true);
+    expect(deleteRes.body.deletedAt).toBeTruthy();
+
+    expect(await storage.locate(storageKey)).toBeNull();
+    expect(await queryOwnerQuotaUsedBytes()).toBe(0);
+
+    // Single tombstone with sensitive metadata erased; finding & link preserved.
+    const tombstoneCount = await pgClient.query<{ count: number; title: string | null; description: string | null }>(
+      `SELECT COUNT(*)::int AS "count", MAX("title") AS "title", MAX("description") AS "description"
+       FROM "evidence" WHERE "id" = $1::uuid AND "state" = 'Deleted'`,
+      [evidenceId],
+    );
+    expect(tombstoneCount.rows[0]).toEqual({ count: 1, title: null, description: null });
+
+    const findingAfter = await read(ownerA, `/api/v1/projects/${projectId}/findings/${findingId}`);
+    expect(findingAfter.status).toBe(200);
+    expect(findingAfter.body.evidenceLinks[0].evidence.state).toBe('Deleted');
+    expect(JSON.stringify(findingAfter.body)).not.toContain('Sensitive rejected-then-lookup-failed');
+
+    // Restart, repeated deletion, and reconciliation all stay clean and idempotent.
+    const restartedApp = await bootApp();
+    try {
+      const restartedSession = await signIn(OWNER_A_LOGIN, restartedApp);
+      const repeatDelete = await request(restartedApp.getHttpServer())
+        .post(`/api/v1/evidence/${evidenceId}/delete`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(restartedSession.jar))
+        .set('X-CSRF-Token', restartedSession.csrfToken)
+        .send({ projectId });
+      expect(repeatDelete.status).toBe(200);
+      expect(repeatDelete.body.state).toBe('Deleted');
+      expect(repeatDelete.body.deletedAt).toBe(deleteRes.body.deletedAt);
+    } finally {
+      await restartedApp.close();
+    }
+
+    const reconcileRes = await runCli(RECONCILE_SCRIPT, ['--json'], '', {
+      DATABASE_URL: databaseUrl,
+      EVIDENCE_STORAGE_PROVIDER: 'fake',
+      EVIDENCE_FAKE_STORAGE_DIR: fakeDir,
+      EVIDENCE_TEMP_DIR: tempDir,
+      APP_ORIGIN,
+    });
+    expect(reconcileRes.code).toBe(0);
+    expect(await queryOwnerQuotaUsedBytes()).toBe(0);
+  });
+
+  it('recovers from a failed pre-write locate on retry after an original Uncertain write whose object exists, preserving Attempt 1 and its quota reservation', async () => {
+    const { projectId, sessionId } = await createProjectAndSession(ownerA, 'PreWriteLookupUncertain');
+
+    // 1. Original upload commits to storage then raises an Uncertain write error.
+    storage.injectFault({ uncertainNextPutOnce: 1 });
+    const firstRes = await mutate(ownerA, request(server()).post('/api/v1/evidence'))
+      .field('projectId', projectId)
+      .field('sessionId', sessionId)
+      .field('title', 'Sensitive uncertain-then-lookup-failed shot')
+      .attach('file', pngBytes, { filename: 'uncertain-shot.png', contentType: 'image/png' });
+    expect(firstRes.status).toBe(503);
+    const operationId = firstRes.body.operationId as string;
+    const evidenceId = firstRes.body.evidenceId as string;
+    const storageKey = `evidence/${operationId}`;
+    expect(await storage.locate(storageKey)).not.toBeNull();
+    expect(await queryOwnerQuotaUsedBytes()).toBe(pngBytes.length);
+
+    // 2. Retry fails during pre-write storage.locate before any PUT is issued.
+    storage.injectFault({ failNextLocate: 1 });
+    const failedLocateRetry = await mutate(
+      ownerA,
+      request(server()).post(`/api/v1/evidence/operations/${operationId}/retry`),
+    ).attach('file', pngBytes, { filename: 'uncertain-shot.png', contentType: 'image/png' });
+    expect(failedLocateRetry.status).toBe(503);
+    expect(failedLocateRetry.body.code).toBe('STORAGE_UNAVAILABLE');
+
+    // Attempt 1 MUST stay Uncertain (failed lookup says nothing about earlier write!) AND quota reservation stays intact!
+    // Only Attempt 2 is marked RejectedNoCommit, and its active lease is released promptly.
+    const attemptsAfterLookupFail = await pgClient.query<{ generation: number; state: string }>(
+      `SELECT "generation", "state"::text AS "state"
+       FROM "evidence_upload_attempts"
+       WHERE "operation_id" = $1::uuid
+       ORDER BY "generation" ASC`,
+      [operationId],
+    );
+    expect(attemptsAfterLookupFail.rows).toEqual([
+      { generation: 1, state: 'Uncertain' },
+      { generation: 2, state: 'RejectedNoCommit' },
+    ]);
+
+    const opAfterLookupFail = await pgClient.query<{
+      lease_expires_at: Date | null;
+      reserved_bytes: string;
+    }>(
+      `SELECT "lease_expires_at", "reserved_bytes"::text AS "reserved_bytes"
+       FROM "evidence_upload_operations"
+       WHERE "id" = $1::uuid`,
+      [operationId],
+    );
+    expect(opAfterLookupFail.rows[0]!.lease_expires_at).toBeNull();
+    expect(Number(opAfterLookupFail.rows[0]!.reserved_bytes)).toBe(pngBytes.length);
+    expect(await queryOwnerQuotaUsedBytes()).toBe(pngBytes.length);
+
+    // 3. Immediate retry reconciles existing object -> Attempt 1 Committed, Attempts 2 & 3 RejectedNoCommit -> Ready!
+    const recoveryRetry = await mutate(
+      ownerA,
+      request(server()).post(`/api/v1/evidence/operations/${operationId}/retry`),
+    ).attach('file', pngBytes, { filename: 'uncertain-shot.png', contentType: 'image/png' });
+    expect(recoveryRetry.status).toBe(200);
+    expect(recoveryRetry.body.id).toBe(evidenceId);
+    expect(recoveryRetry.body.state).toBe('Ready');
+
+    const attemptsWhenReady = await pgClient.query<{ generation: number; state: string }>(
+      `SELECT "generation", "state"::text AS "state"
+       FROM "evidence_upload_attempts"
+       WHERE "operation_id" = $1::uuid
+       ORDER BY "generation" ASC`,
+      [operationId],
+    );
+    expect(attemptsWhenReady.rows).toEqual([
+      { generation: 1, state: 'Committed' },
+      { generation: 2, state: 'RejectedNoCommit' },
+      { generation: 3, state: 'RejectedNoCommit' },
+    ]);
+
+    // 4. Deletion removes object, clears metadata, preserves finding, leaves one tombstone, releases quota once!
+    const findingId = await createFinding(
+      ownerA,
+      projectId,
+      sessionId,
+      'Uncertain PreWrite Lookup Finding',
+      [evidenceId],
+    );
+    const deleteRes = await mutate(
+      ownerA,
+      request(server()).post(`/api/v1/evidence/${evidenceId}/delete`),
+    ).send({
+      projectId,
+      expectedFindingCount: 1,
+      expectedObservationCount: 0,
+      expectedRetestCount: 0,
+    });
+    expect(deleteRes.status).toBe(200);
+    expect(deleteRes.body.state).toBe('Deleted');
+    expect(deleteRes.body.quotaReleased).toBe(true);
+    expect(await storage.locate(storageKey)).toBeNull();
+    expect(await queryOwnerQuotaUsedBytes()).toBe(0);
+
+    const findingAfter = await read(ownerA, `/api/v1/projects/${projectId}/findings/${findingId}`);
+    expect(findingAfter.status).toBe(200);
+    expect(findingAfter.body.evidenceLinks[0].evidence.state).toBe('Deleted');
+    expect(JSON.stringify(findingAfter.body)).not.toContain('Sensitive uncertain-then-lookup-failed');
+  });
+
+  it('prevents a delayed Completed-retry multipart stream (paused after admission, before first file part) from creating any temp file after Deleted', async () => {
+    const liveApp = await bootApp({ EVIDENCE_LEASE_HEARTBEAT_MS: '50' });
+    await liveApp.listen(0, '127.0.0.1');
+    const addr = liveApp.getHttpServer().address() as { port: number };
+    const session = await signIn(OWNER_A_LOGIN, liveApp);
+    // Use a ~120 KiB PNG so sending the first half reliably flushes past TCP/busboy buffers onto disk
+    const largePng = await sharp(crypto.randomBytes(200 * 200 * 3), {
+      raw: { width: 200, height: 200, channels: 3 },
+    })
+      .png({ compressionLevel: 0 })
+      .toBuffer();
+
+    let req: http.ClientRequest | null = null;
+    try {
+      const client = await request(liveApp.getHttpServer())
+        .post('/api/v1/clients')
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(session.jar))
+        .set('X-CSRF-Token', session.csrfToken)
+        .send({ name: 'DelayedRetry Client' });
+      expect(client.status).toBe(201);
+      const project = await request(liveApp.getHttpServer())
+        .post(`/api/v1/clients/${client.body.id}/projects`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(session.jar))
+        .set('X-CSRF-Token', session.csrfToken)
+        .send({ name: 'DelayedRetry Project' });
+      expect(project.status).toBe(201);
+      const projectId = project.body.id as string;
+
+      const uploadRes = await request(liveApp.getHttpServer())
+        .post('/api/v1/evidence')
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(session.jar))
+        .set('X-CSRF-Token', session.csrfToken)
+        .field('projectId', projectId)
+        .field('title', 'Delayed retry target')
+        .attach('file', largePng, { filename: 'target.png', contentType: 'image/png' });
+      expect(uploadRes.status).toBe(201);
+      const evidenceId = uploadRes.body.id as string;
+      const opRow = await pgClient.query<{ id: string }>(
+        `SELECT "id" FROM "evidence_upload_operations" WHERE "evidence_id" = $1::uuid`,
+        [evidenceId],
+      );
+      const operationId = opRow.rows[0]!.id;
+
+      // Backdate completed_at & updated_at so we can deterministically observe post-admission entry
+      await pgClient.query(
+        `UPDATE "evidence_upload_operations"
+         SET "completed_at" = CURRENT_TIMESTAMP - INTERVAL '5 minutes',
+             "updated_at" = CURRENT_TIMESTAMP - INTERVAL '5 minutes'
+         WHERE "id" = $1::uuid`,
+        [operationId],
+      );
+
+      // Start a real streaming multipart retry and pause AFTER admission BEFORE sending the file part!
+      const boundary = '----qaehDelayedRetryBoundary12345';
+      let resolveResponse!: (res: { status: number; body: string }) => void;
+      const retryResponsePromise = new Promise<{ status: number; body: string }>((resolve) => {
+        resolveResponse = resolve;
+      });
+
+      req = http.request(
+        {
+          host: '127.0.0.1',
+          port: addr.port,
+          method: 'POST',
+          path: `/api/v1/evidence/operations/${operationId}/retry`,
+          headers: {
+            Origin: APP_ORIGIN,
+            Cookie: cookieHeader(session.jar),
+            'X-CSRF-Token': session.csrfToken,
+            'Content-Type': `multipart/form-data; boundary=${boundary}`,
+            'Transfer-Encoding': 'chunked',
+            Connection: 'close',
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () => {
+            resolveResponse({
+              status: res.statusCode ?? 0,
+              body: Buffer.concat(chunks).toString('utf8'),
+            });
+          });
+        },
+      );
+      req.on('error', () => {
+        resolveResponse({ status: 0, body: 'socket-error' });
+      });
+
+      // Write only an RFC 2046 multipart preamble so headers flush and busboy waits before the first file part
+      req.write('\r\n');
+
+      // Controlled barrier: wait until retryUploadFromRequest has passed Completed admission
+      let admitted = false;
+      for (let i = 0; i < 80; i += 1) {
+        const check = await pgClient.query<{ active: boolean }>(
+          `SELECT ("updated_at" > "completed_at") AS "active"
+           FROM "evidence_upload_operations"
+           WHERE "id" = $1::uuid`,
+          [operationId],
+        );
+        if (check.rows[0]?.active) {
+          admitted = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(admitted).toBe(true);
+      expect(await fs.readdir(tempDir)).toEqual([]);
+
+      // Confirm deletion while the retry is paused after admission and before the first file part!
+      const deleteRes = await request(liveApp.getHttpServer())
+        .post(`/api/v1/evidence/${evidenceId}/delete`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(session.jar))
+        .set('X-CSRF-Token', session.csrfToken)
+        .send({
+          projectId,
+          expectedFindingCount: 0,
+          expectedObservationCount: 0,
+          expectedRetestCount: 0,
+        });
+      expect(deleteRes.status).toBe(200);
+      expect(['Deleted', 'DeletionPending']).toContain(deleteRes.body.state);
+
+      // Release the first half of the delayed file part and keep the stream open!
+      const half = Math.floor(largePng.length / 2);
+      const filePartHeader = Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="delayed.png"\r\nContent-Type: image/png\r\n\r\n`,
+        'utf8',
+      );
+      let sawTempFileAfterDeleted = false;
+      const watcher = setInterval(() => {
+        void fs.readdir(tempDir).then((entries) => {
+          if (deleteRes.body.state === 'Deleted' && entries.length > 0) {
+            sawTempFileAfterDeleted = true;
+          }
+        });
+      }, 5);
+
+      try {
+        if (!req.destroyed) {
+          req.write(Buffer.concat([filePartHeader, largePng.subarray(0, half)]));
+        }
+        await new Promise((r) => setTimeout(r, 200));
+
+        // While the delayed stream is still open: if deletion already returned Deleted, ZERO temp files may exist!
+        if (deleteRes.body.state === 'Deleted') {
+          expect(await fs.readdir(tempDir)).toEqual([]);
+        }
+
+        // Send remaining bytes and close stream
+        if (!req.destroyed) {
+          req.end(
+            Buffer.concat([largePng.subarray(half), Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8')]),
+          );
+        }
+
+        const retryOut = await retryResponsePromise;
+        // A stale retry after deletion must never return Ready (200) or create files after Deleted
+        expect(retryOut.status).not.toBe(200);
+      } finally {
+        clearInterval(watcher);
+        if (!req.destroyed) {
+          req.destroy();
+        }
+      }
+
+      expect(sawTempFileAfterDeleted).toBe(false);
+      expect(await fs.readdir(tempDir)).toEqual([]);
+      expect(await queryOwnerQuotaUsedBytes()).toBe(0);
+
+      // Downloads and new finding links are denied; no resurrection.
+      const deniedDownload = await request(liveApp.getHttpServer())
+        .get(`/api/v1/evidence/${evidenceId}/content`)
+        .set('Cookie', cookieHeader(session.jar));
+      expect([404, 409, 410]).toContain(deniedDownload.status);
+
+      const deniedLink = await request(liveApp.getHttpServer())
+        .post(`/api/v1/projects/${projectId}/findings`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(session.jar))
+        .set('X-CSRF-Token', session.csrfToken)
+        .send({
+          title: 'Cannot link deleted evidence',
+          severity: 'Medium',
+          reproductionSteps: 'Attempt to link deleted evidence.',
+          actualResult: 'Should fail.',
+          evidenceIds: [evidenceId],
+        });
+      expect([400, 404, 409]).toContain(deniedLink.status);
+
+      // Unrelated uploads remain completely unaffected.
+      const unrelatedRes = await request(liveApp.getHttpServer())
+        .post('/api/v1/evidence')
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(session.jar))
+        .set('X-CSRF-Token', session.csrfToken)
+        .field('projectId', projectId)
+        .field('title', 'Unrelated healthy upload')
+        .attach('file', pngBytes, { filename: 'healthy.png', contentType: 'image/png' });
+      expect(unrelatedRes.status).toBe(201);
+      expect(unrelatedRes.body.state).toBe('Ready');
+
+      // Restart and reconcile keep target Deleted, tempDir clean, and quota equal to only unrelatedRes.
+      const restarted = await bootApp();
+      try {
+        const restartedSession = await signIn(OWNER_A_LOGIN, restarted);
+        const stillDeleted = await request(restarted.getHttpServer())
+          .post(`/api/v1/evidence/${evidenceId}/delete`)
+          .set('Origin', APP_ORIGIN)
+          .set('Cookie', cookieHeader(restartedSession.jar))
+          .set('X-CSRF-Token', restartedSession.csrfToken)
+          .send({ projectId });
+        expect(stillDeleted.status).toBe(200);
+        expect(stillDeleted.body.state).toBe('Deleted');
+      } finally {
+        await restarted.close();
+      }
+
+      const reconcileRes = await runCli(RECONCILE_SCRIPT, ['--json'], '', {
+        DATABASE_URL: databaseUrl,
+        EVIDENCE_STORAGE_PROVIDER: 'fake',
+        EVIDENCE_FAKE_STORAGE_DIR: fakeDir,
+        EVIDENCE_TEMP_DIR: tempDir,
+        APP_ORIGIN,
+      });
+      expect(reconcileRes.code).toBe(0);
+      expect(await fs.readdir(tempDir)).toEqual([]);
+      expect(await queryOwnerQuotaUsedBytes()).toBe(pngBytes.length);
+    } finally {
+      if (req && !req.destroyed) {
+        req.destroy();
+      }
+      await liveApp.close();
+    }
+  });
+
+  it('coordinates an already-open Completed-retry temp file with deletion from a second API instance sharing the staging directory', async () => {
+    // Use a long heartbeat on instance A so the open-file check stays deterministically paused while B deletes.
+    const instanceA = await bootApp({ EVIDENCE_LEASE_HEARTBEAT_MS: '5000' });
+    const instanceB = await bootApp({ EVIDENCE_LEASE_HEARTBEAT_MS: '5000' });
+    await instanceA.listen(0, '127.0.0.1');
+    const addrA = instanceA.getHttpServer().address() as { port: number };
+    const sessionA = await signIn(OWNER_A_LOGIN, instanceA);
+    const sessionB = await signIn(OWNER_A_LOGIN, instanceB);
+    const largePng = await sharp(crypto.randomBytes(200 * 200 * 3), {
+      raw: { width: 200, height: 200, channels: 3 },
+    })
+      .png({ compressionLevel: 0 })
+      .toBuffer();
+
+    let req: http.ClientRequest | null = null;
+    try {
+      const client = await request(instanceA.getHttpServer())
+        .post('/api/v1/clients')
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(sessionA.jar))
+        .set('X-CSRF-Token', sessionA.csrfToken)
+        .send({ name: 'CrossProc Client' });
+      const project = await request(instanceA.getHttpServer())
+        .post(`/api/v1/clients/${client.body.id}/projects`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(sessionA.jar))
+        .set('X-CSRF-Token', sessionA.csrfToken)
+        .send({ name: 'CrossProc Project' });
+      const projectId = project.body.id as string;
+
+      const uploadRes = await request(instanceA.getHttpServer())
+        .post('/api/v1/evidence')
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(sessionA.jar))
+        .set('X-CSRF-Token', sessionA.csrfToken)
+        .field('projectId', projectId)
+        .field('title', 'Cross-process open temp file shot')
+        .attach('file', largePng, { filename: 'cross-proc.png', contentType: 'image/png' });
+      expect(uploadRes.status).toBe(201);
+      const evidenceId = uploadRes.body.id as string;
+      const opRow = await pgClient.query<{ id: string }>(
+        `SELECT "id" FROM "evidence_upload_operations" WHERE "evidence_id" = $1::uuid`,
+        [evidenceId],
+      );
+      const operationId = opRow.rows[0]!.id;
+
+      // Start a real multipart retry on instance A, send half of the file so the .part file IS OPEN on disk, then pause!
+      const boundary = '----qaehCrossProcOpenBoundary67890';
+      let resolveRetry!: (res: { status: number; body: string }) => void;
+      const retryPromise = new Promise<{ status: number; body: string }>((resolve) => {
+        resolveRetry = resolve;
+      });
+
+      req = http.request(
+        {
+          host: '127.0.0.1',
+          port: addrA.port,
+          method: 'POST',
+          path: `/api/v1/evidence/operations/${operationId}/retry`,
+          headers: {
+            Origin: APP_ORIGIN,
+            Cookie: cookieHeader(sessionA.jar),
+            'X-CSRF-Token': sessionA.csrfToken,
+            'Content-Type': `multipart/form-data; boundary=${boundary}`,
+            'Transfer-Encoding': 'chunked',
+            Connection: 'close',
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () =>
+            resolveRetry({
+              status: res.statusCode ?? 0,
+              body: Buffer.concat(chunks).toString('utf8'),
+            }),
+          );
+        },
+      );
+      req.on('error', () => resolveRetry({ status: 0, body: 'socket-error' }));
+
+      const half = Math.floor(largePng.length / 2);
+      const headerPart = Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="cross-proc.png"\r\nContent-Type: image/png\r\n\r\n`,
+        'utf8',
+      );
+      req.write(Buffer.concat([headerPart, largePng.subarray(0, half)]));
+
+      // Barrier: wait until instance A has created and opened the staging file on disk
+      let openTempFiles: string[] = [];
+      for (let i = 0; i < 80; i += 1) {
+        openTempFiles = (await fs.readdir(tempDir)).filter((f) => f.includes(operationId));
+        if (openTempFiles.length > 0) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(openTempFiles.length).toBe(1);
+
+      // Confirm deletion from instance B (different process/TempUploadManager sharing tempDir!) while A's file is open!
+      const deleteFromB = await request(instanceB.getHttpServer())
+        .post(`/api/v1/evidence/${evidenceId}/delete`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(sessionB.jar))
+        .set('X-CSRF-Token', sessionB.csrfToken)
+        .send({
+          projectId,
+          expectedFindingCount: 0,
+          expectedObservationCount: 0,
+          expectedRetestCount: 0,
+        });
+      expect(deleteFromB.status).toBe(200);
+      // Must stay visibly DeletionPending with quota reserved while instance A still holds the open staging writer!
+      expect(deleteFromB.body.state).toBe('DeletionPending');
+      expect(deleteFromB.body.quotaReleased).toBe(false);
+      expect(await queryOwnerQuotaUsedBytes()).toBe(largePng.length);
+
+      // Immediate download and new-link denial while DeletionPending
+      const deniedDownload = await request(instanceB.getHttpServer())
+        .get(`/api/v1/evidence/${evidenceId}/content`)
+        .set('Cookie', cookieHeader(sessionB.jar));
+      expect([404, 409, 410]).toContain(deniedDownload.status);
+
+      const deniedLink = await request(instanceB.getHttpServer())
+        .post(`/api/v1/projects/${projectId}/findings`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(sessionB.jar))
+        .set('X-CSRF-Token', sessionB.csrfToken)
+        .send({
+          title: 'Denied during DeletionPending',
+          severity: 'Low',
+          reproductionSteps: 'Link while DeletionPending.',
+          actualResult: 'Must be rejected.',
+          evidenceIds: [evidenceId],
+        });
+      expect([400, 404, 409]).toContain(deniedLink.status);
+
+      // Unrelated upload succeeds undisturbed while this operation is DeletionPending.
+      const unrelatedUpload = await request(instanceB.getHttpServer())
+        .post('/api/v1/evidence')
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(sessionB.jar))
+        .set('X-CSRF-Token', sessionB.csrfToken)
+        .field('projectId', projectId)
+        .field('title', 'Unrelated concurrent shot')
+        .attach('file', pngBytes, { filename: 'unrelated.png', contentType: 'image/png' });
+      expect(unrelatedUpload.status).toBe(201);
+      expect(unrelatedUpload.body.state).toBe('Ready');
+
+      // Now finish streaming on instance A -> instance A cleans up its file and releases its staging lease
+      if (!req.destroyed) {
+        req.end(
+          Buffer.concat([largePng.subarray(half), Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8')]),
+        );
+      }
+      const retryOut = await retryPromise;
+      expect(retryOut.status).not.toBe(200);
+      expect(await fs.readdir(tempDir)).toEqual([]);
+
+      // Retry deletion from instance B now settles cleanly to Deleted, removes object, releases quota once!
+      const settleFromB = await request(instanceB.getHttpServer())
+        .post(`/api/v1/evidence/${evidenceId}/delete`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(sessionB.jar))
+        .set('X-CSRF-Token', sessionB.csrfToken)
+        .send({ projectId });
+      expect(settleFromB.status).toBe(200);
+      expect(settleFromB.body.state).toBe('Deleted');
+      expect(settleFromB.body.quotaReleased).toBe(true);
+      expect(await fs.readdir(tempDir)).toEqual([]);
+      expect(await storage.locate(`evidence/${operationId}`)).toBeNull();
+      // Only unrelatedUpload remains in owner quota!
+      expect(await queryOwnerQuotaUsedBytes()).toBe(pngBytes.length);
+    } finally {
+      if (req && !req.destroyed) {
+        req.destroy();
+      }
+      await instanceB.close();
+      await instanceA.close();
+    }
+  });
+
+  it('aborts a stalled open Completed-retry stream on deletion, cleans up after client disconnect, and settles cleanly after restart', async () => {
+    const instanceA = await bootApp({ EVIDENCE_LEASE_HEARTBEAT_MS: '50' });
+    const instanceB = await bootApp({ EVIDENCE_LEASE_HEARTBEAT_MS: '50' });
+    await instanceA.listen(0, '127.0.0.1');
+    const addrA = instanceA.getHttpServer().address() as { port: number };
+    const sessionA = await signIn(OWNER_A_LOGIN, instanceA);
+    const sessionB = await signIn(OWNER_A_LOGIN, instanceB);
+    const largePng = await sharp(crypto.randomBytes(200 * 200 * 3), {
+      raw: { width: 200, height: 200, channels: 3 },
+    })
+      .png({ compressionLevel: 0 })
+      .toBuffer();
+
+    let req: http.ClientRequest | null = null;
+    try {
+      const client = await request(instanceA.getHttpServer())
+        .post('/api/v1/clients')
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(sessionA.jar))
+        .set('X-CSRF-Token', sessionA.csrfToken)
+        .send({ name: 'StalledStream Client' });
+      const project = await request(instanceA.getHttpServer())
+        .post(`/api/v1/clients/${client.body.id}/projects`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(sessionA.jar))
+        .set('X-CSRF-Token', sessionA.csrfToken)
+        .send({ name: 'StalledStream Project' });
+      const projectId = project.body.id as string;
+
+      const uploadRes = await request(instanceA.getHttpServer())
+        .post('/api/v1/evidence')
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(sessionA.jar))
+        .set('X-CSRF-Token', sessionA.csrfToken)
+        .field('projectId', projectId)
+        .field('title', 'Stalled stream shot')
+        .attach('file', largePng, { filename: 'stalled.png', contentType: 'image/png' });
+      expect(uploadRes.status).toBe(201);
+      const evidenceId = uploadRes.body.id as string;
+      const opRow = await pgClient.query<{ id: string }>(
+        `SELECT "id" FROM "evidence_upload_operations" WHERE "evidence_id" = $1::uuid`,
+        [evidenceId],
+      );
+      const operationId = opRow.rows[0]!.id;
+
+      const boundary = '----qaehStalledAbortBoundary99999';
+      let resolveRetry!: (res: { status: number; body: string }) => void;
+      const retryPromise = new Promise<{ status: number; body: string }>((resolve) => {
+        resolveRetry = resolve;
+      });
+
+      req = http.request(
+        {
+          host: '127.0.0.1',
+          port: addrA.port,
+          method: 'POST',
+          path: `/api/v1/evidence/operations/${operationId}/retry`,
+          headers: {
+            Origin: APP_ORIGIN,
+            Cookie: cookieHeader(sessionA.jar),
+            'X-CSRF-Token': sessionA.csrfToken,
+            'Content-Type': `multipart/form-data; boundary=${boundary}`,
+            'Transfer-Encoding': 'chunked',
+            Connection: 'close',
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(c));
+          res.on('end', () =>
+            resolveRetry({
+              status: res.statusCode ?? 0,
+              body: Buffer.concat(chunks).toString('utf8'),
+            }),
+          );
+        },
+      );
+      req.on('error', () => resolveRetry({ status: 0, body: 'socket-error' }));
+
+      const half = Math.floor(largePng.length / 2);
+      const headerPart = Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="stalled.png"\r\nContent-Type: image/png\r\n\r\n`,
+        'utf8',
+      );
+      req.write(Buffer.concat([headerPart, largePng.subarray(0, half)]));
+
+      // Barrier: wait until staging file exists on disk
+      let staged = false;
+      for (let i = 0; i < 80; i += 1) {
+        if ((await fs.readdir(tempDir)).some((f) => f.includes(operationId))) {
+          staged = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(staged).toBe(true);
+
+      // Delete from instance B while client NEVER sends remaining bytes (stalled!)
+      const del1 = await request(instanceB.getHttpServer())
+        .post(`/api/v1/evidence/${evidenceId}/delete`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(sessionB.jar))
+        .set('X-CSRF-Token', sessionB.csrfToken)
+        .send({
+          projectId,
+          expectedFindingCount: 0,
+          expectedObservationCount: 0,
+          expectedRetestCount: 0,
+        });
+      expect(del1.status).toBe(200);
+      expect(del1.body.state).toBe('DeletionPending');
+
+      // Instance A's staging-lease heartbeat detects canceled_at and aborts the stalled writer promptly!
+      const abortedOut = await retryPromise;
+      expect(abortedOut.status).not.toBe(200);
+      if (!req.destroyed) {
+        req.destroy();
+      }
+
+      // Wait briefly for cleanup + staging lease release
+      for (let i = 0; i < 40; i += 1) {
+        const leases = await pgClient.query<{ cnt: number }>(
+          `SELECT COUNT(*)::int AS "cnt" FROM "evidence_staging_leases" WHERE "operation_id" = $1::uuid`,
+          [operationId],
+        );
+        if ((leases.rows[0]?.cnt ?? 0) === 0 && (await fs.readdir(tempDir)).length === 0) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(await fs.readdir(tempDir)).toEqual([]);
+
+      // Simulate restart + reconciliation settling DeletionPending -> Deleted cleanly
+      const reconcileRes = await runCli(RECONCILE_SCRIPT, ['--json'], '', {
+        DATABASE_URL: databaseUrl,
+        EVIDENCE_STORAGE_PROVIDER: 'fake',
+        EVIDENCE_FAKE_STORAGE_DIR: fakeDir,
+        EVIDENCE_TEMP_DIR: tempDir,
+        APP_ORIGIN,
+      });
+      expect(reconcileRes.code).toBe(0);
+      const parsed = JSON.parse(reconcileRes.stdout) as { completedDeletions: string[] };
+      expect(parsed.completedDeletions).toContain(operationId);
+      expect(await fs.readdir(tempDir)).toEqual([]);
+      expect(await storage.locate(`evidence/${operationId}`)).toBeNull();
+      expect(await queryOwnerQuotaUsedBytes()).toBe(0);
+    } finally {
+      if (req && !req.destroyed) {
+        req.destroy();
+      }
+      await instanceB.close();
+      await instanceA.close();
+    }
   });
 });

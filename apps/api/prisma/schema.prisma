@@ -206,14 +206,28 @@ model EvidenceUploadOperation {
   createdAt         DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt         DateTime              @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  evidence Evidence?               @relation(fields: [evidenceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  owner    Owner                   @relation(fields: [ownerId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  project  Project?                @relation(fields: [projectId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  attempts EvidenceUploadAttempt[]
+  evidence      Evidence?               @relation(fields: [evidenceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  owner         Owner                   @relation(fields: [ownerId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  project       Project?                @relation(fields: [projectId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  attempts      EvidenceUploadAttempt[]
+  stagingLeases EvidenceStagingLease[]
 
   @@index([ownerId, leaseExpiresAt], map: "evidence_upload_ops_owner_lease_idx")
   @@index([ownerId, status], map: "evidence_upload_ops_owner_status_idx")
   @@map("evidence_upload_operations")
+}
+
+model EvidenceStagingLease {
+  id             String   @id @default(uuid()) @db.Uuid
+  operationId    String   @map("operation_id") @db.Uuid
+  leaseExpiresAt DateTime @map("lease_expires_at") @db.Timestamptz(6)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  operation EvidenceUploadOperation @relation(fields: [operationId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@index([operationId, leaseExpiresAt], map: "evidence_staging_leases_operation_expiry_idx")
+  @@map("evidence_staging_leases")
 }
 
 model EvidenceUploadAttempt {

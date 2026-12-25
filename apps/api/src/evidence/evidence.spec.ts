@@ -283,6 +283,7 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
       }
     >();
     const evidences = new Map<string, Record<string, unknown>>();
+    const stagingLeases = new Map<string, { id: string; operationId: string }>();
     const attempts = new Map<string, { id: string; operationId: string; state: string; settleFuture: boolean }>();
 
     const executeSql = async (strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown> => {
@@ -347,7 +348,49 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
       if (sql.includes('FROM "test_sessions"')) {
         return [{ id: SESSION_ID }];
       }
-      if (sql.includes('FROM "evidence_upload_operations"') && sql.includes('FOR UPDATE')) {
+      if (sql.includes('INSERT INTO "evidence_staging_leases"')) {
+        const [leaseId, opId] = values as [string, string];
+        stagingLeases.set(leaseId, { id: leaseId, operationId: opId });
+        return 1;
+      }
+      if (sql.includes('DELETE FROM "evidence_staging_leases"')) {
+        if (sql.includes('WHERE "id" =')) {
+          stagingLeases.delete(values[0] as string);
+        } else if (sql.includes('WHERE "operation_id" =')) {
+          const opId = values[0] as string;
+          for (const [k, v] of stagingLeases) {
+            if (v.operationId === opId) stagingLeases.delete(k);
+          }
+        }
+        return 1;
+      }
+      if (sql.includes('UPDATE "evidence_staging_leases"')) {
+        const [, leaseId] = values as [number, string];
+        const lease = stagingLeases.get(leaseId);
+        const op = lease ? ops.get(lease.operationId) : undefined;
+        return op
+          ? [
+              {
+                status: op.status,
+                canceled_at: op.canceledAt,
+                current_generation: op.currentGeneration,
+              },
+            ]
+          : [];
+      }
+      if (sql.includes('FROM "evidence_staging_leases"')) {
+        if (sql.includes('COUNT(*)::int')) {
+          const opId = values[0] as string;
+          const cnt = [...stagingLeases.values()].filter((l) => l.operationId === opId).length;
+          return [{ cnt }];
+        }
+        const lease = stagingLeases.get(values[0] as string);
+        return lease ? [{ id: lease.id }] : [];
+      }
+      if (
+        sql.includes('FROM "evidence_upload_operations"') &&
+        (sql.includes('FOR UPDATE') || sql.includes('FOR SHARE'))
+      ) {
         const opId = values[0] as string;
         const op = ops.get(opId);
         if (!op) return [];
@@ -691,6 +734,50 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
       failedOpId = (e as EvidenceOperationException).details.operationId!;
     }
     expect(failedOpId).toBeTruthy();
+
+    // Pre-write lookup failure on retry -> marks attempt RejectedNoCommit and returns sanitized 503
+    storage.injectFault({ failNextLocate: 1 });
+    await expect(
+      service.retryUploadFromRequest(
+        ACTOR,
+        failedOpId,
+        buildMultipartRequest([
+          {
+            kind: 'file',
+            fieldName: 'file',
+            filename: 'fail.png',
+            mimeType: 'image/png',
+            bytes: validPng,
+          },
+        ]),
+      ),
+    ).rejects.toMatchObject({
+      details: { code: 'STORAGE_UNAVAILABLE', operationId: failedOpId },
+    });
+
+    // 412 precondition conflict followed by lookup failure -> marks attempt Uncertain and returns sanitized 503
+    storage.injectFault({
+      onPutOnce: async () => {
+        throw new StoragePreconditionFailedError();
+      },
+      failNextLocate: 1,
+    });
+    const preconditionFailReq = buildMultipartRequest([
+      { kind: 'field', name: 'projectId', value: PROJECT_ID },
+      { kind: 'field', name: 'title', value: 'Precondition lookup fail' },
+      {
+        kind: 'file',
+        fieldName: 'file',
+        filename: 'precondition.png',
+        mimeType: 'image/png',
+        bytes: validPng,
+      },
+    ]);
+    await expect(
+      service.uploadScreenshotFromRequest(ACTOR, preconditionFailReq),
+    ).rejects.toMatchObject({
+      details: { code: 'STORAGE_UNAVAILABLE' },
+    });
 
     // Reconcile dry-run and live when absent -> releases dormant failed
     const drySummary = await service.reconcileUnresolvedOperations(ACTOR, { dryRun: true });
@@ -1376,6 +1463,46 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
       details: expect.objectContaining({ code: 'STORAGE_WRITE_OUTCOME_UNCERTAIN' }),
     });
 
+    // Retry pre-write lookup failure (failNextLocate) marks retry RejectedNoCommit and allows immediate recovery
+    storage.injectFault({
+      onPutOnce: async () => {
+        throw new StorageProviderRejectedError('Initial definitive rejection');
+      },
+    });
+    let locateFailOpId = '';
+    try {
+      await service.uploadScreenshotFromRequest(
+        ACTOR,
+        buildMultipartRequest([
+          { kind: 'field', name: 'projectId', value: PROJECT_ID },
+          { kind: 'field', name: 'title', value: 'Pre-write locate failure' },
+          { kind: 'file', fieldName: 'file', filename: 'lf.png', mimeType: 'image/png', bytes: validPng },
+        ]),
+      );
+    } catch (e) {
+      locateFailOpId = (e as EvidenceOperationException).details.operationId!;
+    }
+    storage.injectFault({ failNextLocate: 1 });
+    await expect(
+      service.retryUploadFromRequest(
+        ACTOR,
+        locateFailOpId,
+        buildMultipartRequest([
+          { kind: 'file', fieldName: 'file', filename: 'lf.png', mimeType: 'image/png', bytes: validPng },
+        ]),
+      ),
+    ).rejects.toMatchObject({
+      details: expect.objectContaining({ code: 'STORAGE_UNAVAILABLE' }),
+    });
+    const recoveredAfterLocateFail = await service.retryUploadFromRequest(
+      ACTOR,
+      locateFailOpId,
+      buildMultipartRequest([
+        { kind: 'file', fieldName: 'file', filename: 'lf.png', mimeType: 'image/png', bytes: validPng },
+      ]),
+    );
+    expect(recoveredAfterLocateFail.state).toBe('Ready');
+
     // FakeEvidenceStorageAdapter.locate respects an already-aborted AbortSignal
     const abortedLocate = new AbortController();
     abortedLocate.abort();
@@ -1857,8 +1984,11 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
           ev.state = 'DeletionPending';
           return 1;
         }
-        if (sql.includes('FROM "evidence_upload_attempts"')) {
+        if (sql.includes('FROM "evidence_upload_attempts"') || sql.includes('FROM "evidence_staging_leases"')) {
           return [{ cnt: 0 }];
+        }
+        if (sql.includes('DELETE FROM "evidence_staging_leases"')) {
+          return 0;
         }
         if (sql.includes('UPDATE "evidence_upload_operations"') && sql.includes("'Deleted'")) {
           const op = opMap.get(values[0] as string)!;
@@ -2003,6 +2133,100 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
       });
       expect(syntheticRes.state).toBe('Deleted');
       expect(syntheticRes.quotaReleased).toBe(true);
+    });
+
+    it('covers fenced multipart file creation, abort signal cancellation, and TempUploadManager active-operation checks', async () => {
+      const tempDir = path.join(tmpRoot, 'fenced-tmp');
+      const manager = new TempUploadManager(tempDir, 10 * 1024 * 1024);
+      const opId = crypto.randomUUID();
+
+      // Active file check blocks removeForOperation until unregistered
+      const manualFile = path.join(tempDir, `upload-${opId}-${crypto.randomUUID()}.part`);
+      await manager.ensurePrivateDir();
+      await fs.writeFile(manualFile, 'active-bytes', { mode: 0o600 });
+      manager.registerActiveFile(manualFile);
+      expect(manager.hasActiveFilesForOperation(opId)).toBe(true);
+      expect(await manager.hasFilesForOperation(opId)).toBe(true);
+      expect(await manager.removeForOperation(opId)).toBe(false);
+      manager.unregisterActiveFile(manualFile);
+      expect(await manager.removeForOperation(opId)).toBe(true);
+      expect(await manager.hasFilesForOperation(opId)).toBe(false);
+
+      // beforeCreateFile rejection prevents creating any file on disk
+      const rejectedReq = buildMultipartRequest([
+        {
+          kind: 'file',
+          fieldName: 'file',
+          filename: 'late.png',
+          mimeType: 'image/png',
+          bytes: validPng,
+        },
+      ]);
+      await expect(
+        readSingleFileMultipartRequest(rejectedReq, manager, {
+          allowedFields: new Set(),
+          maxFileBytes: 1024 * 1024,
+          maxReservedBytes: 1024 * 1024,
+          operationId: opId,
+          beforeCreateFile: async () => {
+            throw new EvidenceOperationException({
+              status: 409,
+              code: 'OPERATION_NOT_RETRYABLE',
+              message: 'Canceled or deleted upload operations cannot be retried.',
+              operationId: opId,
+            });
+          },
+        }),
+      ).rejects.toMatchObject({
+        details: { code: 'OPERATION_NOT_RETRYABLE' },
+      });
+      expect(await manager.hasFilesForOperation(opId)).toBe(false);
+
+      // Pre-aborted abortSignal rejects immediately without creating a file
+      const aborted = new AbortController();
+      aborted.abort();
+      const abortedReq = buildMultipartRequest([
+        {
+          kind: 'file',
+          fieldName: 'file',
+          filename: 'aborted.png',
+          mimeType: 'image/png',
+          bytes: validPng,
+        },
+      ]);
+      await expect(
+        readSingleFileMultipartRequest(abortedReq, manager, {
+          allowedFields: new Set(),
+          maxFileBytes: 1024 * 1024,
+          maxReservedBytes: 1024 * 1024,
+          operationId: opId,
+          abortSignal: aborted.signal,
+          beforeCreateFile: async (filePath) => fs.open(filePath, 'wx', 0o600),
+        }),
+      ).rejects.toBeInstanceOf(EvidenceOperationException);
+      expect(await manager.hasFilesForOperation(opId)).toBe(false);
+
+      // Successful fenced creation streams bytes and cleans up cleanly
+      const okReq = buildMultipartRequest([
+        {
+          kind: 'file',
+          fieldName: 'file',
+          filename: 'ok.png',
+          mimeType: 'image/png',
+          bytes: validPng,
+        },
+      ]);
+      const received = await readSingleFileMultipartRequest(okReq, manager, {
+        allowedFields: new Set(),
+        maxFileBytes: 1024 * 1024,
+        maxReservedBytes: 1024 * 1024,
+        operationId: opId,
+        beforeCreateFile: async (filePath) => fs.open(filePath, 'wx', 0o600),
+      });
+      expect(received.byteSize).toBe(validPng.length);
+      expect(await manager.hasFilesForOperation(opId)).toBe(true);
+      await received.cleanup();
+      expect(await manager.hasFilesForOperation(opId)).toBe(false);
     });
   });
 });
