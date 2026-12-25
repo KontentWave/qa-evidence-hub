@@ -26,8 +26,8 @@ afterEach(() => {
 });
 
 describe('ReportEvidenceImage & ReportPrintControls (P1-07)', () => {
-  it('switches to print-visible Evidence unavailable warning when image fails to load', () => {
-    render(
+  it('renders a print-visible loading notice beside the finding, clears it on load, and switches cleanly to Evidence unavailable on error', () => {
+    const { container } = render(
       <ReportEvidenceImage
         alt="Screenshot for Checkout bug: Disabled CTA"
         caption="Disabled CTA"
@@ -40,13 +40,138 @@ describe('ReportEvidenceImage & ReportPrintControls (P1-07)', () => {
       />,
     );
 
+    // While loading, print-visible notice is rendered outside .no-print (covers both Print button and Ctrl+P)
+    const loadingNotice = container.querySelector('[data-evidence-warning="loading"]');
+    expect(loadingNotice).toBeTruthy();
+    expect(loadingNotice?.closest('.no-print')).toBeNull();
+    expect(screen.getByText('Evidence still loading')).toBeTruthy();
+
     const img = screen.getByRole('img', { name: /Disabled CTA/i });
     expect(img.getAttribute('loading')).toBe('eager');
-    fireEvent.error(img);
+    expect(img.getAttribute('data-load-state')).toBe('loading');
 
+    // Successful load clears the loading notice completely
+    fireEvent.load(img);
+    expect(container.querySelector('[data-evidence-warning="loading"]')).toBeNull();
+    expect(img.getAttribute('data-load-state')).toBe('loaded');
+
+    // Subsequent error replaces the figure with Evidence unavailable (no stale loading warning)
+    fireEvent.error(img);
+    expect(container.querySelector('[data-evidence-warning="loading"]')).toBeNull();
+    expect(container.querySelector('[data-evidence-warning="unavailable"]')).toBeTruthy();
     expect(screen.getByText('Evidence unavailable')).toBeTruthy();
     expect(screen.getByText(/Caption: Disabled CTA/)).toBeTruthy();
     expect(screen.queryByRole('img')).toBeNull();
+  });
+
+  it('syncs image state synchronously on native Ctrl+P beforeprint event', () => {
+    const { container } = render(
+      <ReportEvidenceImage
+        alt="Screenshot for Ctrl+P test"
+        caption="Ctrl+P shot"
+        description={null}
+        evidenceId={EVIDENCE_ID}
+        sanitizedUrl={null}
+        sourceSessionLabel="Sprint 14"
+        src={`/api/v1/evidence/${EVIDENCE_ID}/content`}
+        timestampsLabel="Submitted 2026-12-24 13:00 (Europe/Bratislava)"
+      />,
+    );
+
+    const img = screen.getByRole('img', { name: /Ctrl\+P test/i });
+    Object.defineProperty(img, 'complete', { value: false, configurable: true });
+    window.dispatchEvent(new Event('beforeprint'));
+    expect(container.querySelector('[data-evidence-warning="loading"]')).toBeTruthy();
+
+    // If image completed before Ctrl+P, beforeprint clears loading notice synchronously
+    Object.defineProperty(img, 'complete', { value: true, configurable: true });
+    Object.defineProperty(img, 'naturalWidth', { value: 64, configurable: true });
+    window.dispatchEvent(new Event('beforeprint'));
+    expect(container.querySelector('[data-evidence-warning="loading"]')).toBeNull();
+    expect(img.getAttribute('data-load-state')).toBe('loaded');
+
+    // If image failed before Ctrl+P, beforeprint switches to Evidence unavailable synchronously
+    Object.defineProperty(img, 'naturalWidth', { value: 0, configurable: true });
+    window.dispatchEvent(new Event('beforeprint'));
+    expect(container.querySelector('[data-evidence-warning="loading"]')).toBeNull();
+    expect(container.querySelector('[data-evidence-warning="unavailable"]')).toBeTruthy();
+  });
+
+  it('commits print-visible notices and accurate counts before invoking window.print without double-counting failed images', async () => {
+    let observedStatusDuringPrint = '';
+    let observedLoadingWarningsDuringPrint = 0;
+    let observedUnavailableWarningsDuringPrint = 0;
+
+    const onPrint = vi.fn(() => {
+      observedStatusDuringPrint =
+        document.querySelector('.no-print [role="status"]')?.textContent ?? '';
+      observedLoadingWarningsDuringPrint = document.querySelectorAll(
+        '[data-evidence-warning="loading"]',
+      ).length;
+      observedUnavailableWarningsDuringPrint = document.querySelectorAll(
+        '[data-evidence-warning="unavailable"]',
+      ).length;
+    });
+
+    const slowId = '44444444-4444-4444-8444-444444444441';
+    const failId = '44444444-4444-4444-8444-444444444442';
+
+    render(
+      <div>
+        <ReportEvidenceImage
+          alt="Slow shot"
+          caption="Slow shot"
+          description={null}
+          evidenceId={slowId}
+          sanitizedUrl={null}
+          sourceSessionLabel="Sprint 14"
+          src={`/api/v1/evidence/${slowId}/content`}
+          timestampsLabel="Submitted 2026-12-24 13:00"
+        />
+        <ReportEvidenceImage
+          alt="Failing shot"
+          caption="Failing shot"
+          description={null}
+          evidenceId={failId}
+          sanitizedUrl={null}
+          sourceSessionLabel="Sprint 14"
+          src={`/api/v1/evidence/${failId}/content`}
+          timestampsLabel="Submitted 2026-12-24 13:00"
+        />
+        <ReportPrintControls expectedImageCount={2} imageWaitTimeoutMs={30} onPrint={onPrint} />
+      </div>,
+    );
+
+    const slowImg = screen.getByRole('img', { name: 'Slow shot' });
+    const failImg = screen.getByRole('img', { name: 'Failing shot' });
+    Object.defineProperty(slowImg, 'complete', { value: false, configurable: true });
+    Object.defineProperty(failImg, 'complete', { value: false, configurable: true });
+
+    // Start print while both are loading; failImg errors before timeout while slowImg remains pending
+    fireEvent.click(screen.getByRole('button', { name: /Print report/i }));
+    Object.defineProperty(failImg, 'complete', { value: true, configurable: true });
+    Object.defineProperty(failImg, 'naturalWidth', { value: 0, configurable: true });
+    fireEvent.error(failImg);
+
+    await waitFor(() => expect(onPrint).toHaveBeenCalledTimes(1));
+
+    // Verified INSIDE onPrint (before window.print blocks): exact DOM & counts, zero double-counting
+    expect(observedLoadingWarningsDuringPrint).toBe(1);
+    expect(observedUnavailableWarningsDuringPrint).toBe(1);
+    expect(observedStatusDuringPrint).toContain('1 screenshot(s) were still loading');
+    expect(observedStatusDuringPrint).toContain('1 were unavailable');
+
+    // Now slowImg finishes loading -> loading notice clears and subsequent Print reports only 1 unavailable
+    Object.defineProperty(slowImg, 'complete', { value: true, configurable: true });
+    Object.defineProperty(slowImg, 'naturalWidth', { value: 120, configurable: true });
+    fireEvent.load(slowImg);
+    expect(document.querySelectorAll('[data-evidence-warning="loading"]').length).toBe(0);
+
+    fireEvent.click(screen.getByRole('button', { name: /Print report/i }));
+    await waitFor(() => expect(onPrint).toHaveBeenCalledTimes(2));
+    expect(observedLoadingWarningsDuringPrint).toBe(0);
+    expect(observedUnavailableWarningsDuringPrint).toBe(1);
+    expect(observedStatusDuringPrint).toContain('1 linked screenshot(s) are unavailable');
   });
 
   it('calls window.print only when initiated by the owner and accurately totals unavailable warnings plus failed images', async () => {
@@ -381,7 +506,7 @@ describe('ProjectReportPage SSR rendering (P1-07)', () => {
         snapshotNote: 'Reflects saved project state at report generation time.',
         environment: {
           applicationName: 'QA Evidence Hub',
-          applicationVersion: '0.1.0',
+          applicationVersion: 'sha-ff9f2bdbd562',
           nodeEnv: 'test',
         },
         client: { id: CLIENT_ID, name: 'Acme Retail', notes: 'Synthetic notes' },
@@ -527,5 +652,23 @@ describe('ProjectReportPage SSR rendering (P1-07)', () => {
     expect(screen.getByText('Deleted evidence')).toBeTruthy();
     expect(screen.getByText(/Checkout freeze <script>alert\(1\)<\/script>/)).toBeTruthy();
     expect(container.querySelector('script')).toBeNull();
+
+    // Signed-in login identifier stays visible on screen but is marked .no-print for printed reports,
+    // while report title, timestamp, scope, and verified build identity stay print-visible.
+    const ownerMeta = container.querySelector('.owner-meta');
+    expect(ownerMeta).toBeTruthy();
+    expect(ownerMeta?.classList.contains('no-print')).toBe(true);
+    expect(ownerMeta?.textContent).toContain(OWNER.loginIdentifier);
+
+    const printableClone = container.cloneNode(true) as HTMLElement;
+    for (const hidden of printableClone.querySelectorAll('.no-print, .owner-meta')) {
+      hidden.remove();
+    }
+    expect(printableClone.textContent).not.toContain(OWNER.loginIdentifier);
+    expect(printableClone.textContent).toContain('Project report — Release 2.7');
+    expect(printableClone.textContent).toContain('Europe/Bratislava');
+    expect(printableClone.textContent).toContain('Project-wide across all sessions and statuses');
+    expect(printableClone.textContent).toContain('QA Evidence Hub · Build: sha-ff9f2bdbd562 (test)');
+    expect(container.textContent).not.toContain('v0.1.0');
   });
 });

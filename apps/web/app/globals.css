@@ -930,9 +930,11 @@ a.btn-secondary {
   .site-footer,
   .breadcrumb-nav,
   .workspace-section-nav,
+  .owner-meta,
   .logout-controls,
   .modal-backdrop,
-  .no-print {
+  .no-print,
+  .report-evidence-img[data-load-state='loading'] {
     display: none !important;
   }
 

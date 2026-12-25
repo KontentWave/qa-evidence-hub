@@ -1,6 +1,8 @@
 'use client';
 
 import { useState } from 'react';
+import { flushSync } from 'react-dom';
+import { REPORT_IMAGE_SYNC_EVENT } from './report-evidence-image';
 
 export interface ReportPrintControlsProps {
   readonly expectedImageCount: number;
@@ -8,11 +10,42 @@ export interface ReportPrintControlsProps {
   readonly onPrint?: () => void;
 }
 
-function waitForReportImages(timeoutMs: number): Promise<{
+interface ReportImageSummary {
   readonly loaded: number;
   readonly failed: number;
   readonly timedOut: number;
-}> {
+}
+
+function syncAndSummarizeReportImages(): ReportImageSummary {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event(REPORT_IMAGE_SYNC_EVENT));
+  }
+  const currentImages = Array.from(
+    document.querySelectorAll<HTMLImageElement>('img[data-report-evidence-image="true"]'),
+  );
+  let loaded = 0;
+  let failed = 0;
+  let timedOut = 0;
+  for (const img of currentImages) {
+    if (!img.complete) {
+      timedOut += 1;
+    } else if (img.naturalWidth > 0) {
+      loaded += 1;
+    } else {
+      failed += 1;
+    }
+  }
+  const unavailableWarnings = document.querySelectorAll(
+    '[data-evidence-warning="unavailable"]',
+  ).length;
+  return {
+    loaded,
+    failed: failed + unavailableWarnings,
+    timedOut,
+  };
+}
+
+function waitForReportImages(timeoutMs: number): Promise<ReportImageSummary> {
   if (typeof document === 'undefined') {
     return Promise.resolve({ loaded: 0, failed: 0, timedOut: 0 });
   }
@@ -22,34 +55,8 @@ function waitForReportImages(timeoutMs: number): Promise<{
   );
   const pending = images.filter((img) => !img.complete);
 
-  const summarize = () => {
-    const currentImages = Array.from(
-      document.querySelectorAll<HTMLImageElement>('img[data-report-evidence-image="true"]'),
-    );
-    let loaded = 0;
-    let failed = 0;
-    let timedOut = 0;
-    for (const img of currentImages) {
-      if (!img.complete) {
-        timedOut += 1;
-      } else if (img.naturalWidth > 0) {
-        loaded += 1;
-      } else {
-        failed += 1;
-      }
-    }
-    const unavailableWarnings = document.querySelectorAll(
-      '[data-evidence-warning="unavailable"]',
-    ).length;
-    return {
-      loaded,
-      failed: failed + unavailableWarnings,
-      timedOut,
-    };
-  };
-
   if (pending.length === 0) {
-    return Promise.resolve(summarize());
+    return Promise.resolve().then(() => syncAndSummarizeReportImages());
   }
 
   return new Promise((resolve) => {
@@ -65,7 +72,7 @@ function waitForReportImages(timeoutMs: number): Promise<{
       for (const cleanup of cleanups) {
         cleanup();
       }
-      resolve(summarize());
+      resolve(syncAndSummarizeReportImages());
     };
 
     const timer = window.setTimeout(finish, timeoutMs);
@@ -75,7 +82,7 @@ function waitForReportImages(timeoutMs: number): Promise<{
       const handleDone = () => {
         remaining -= 1;
         if (remaining <= 0) {
-          finish();
+          void Promise.resolve().then(finish);
         }
       };
       img.addEventListener('load', handleDone, { once: true });
@@ -86,6 +93,22 @@ function waitForReportImages(timeoutMs: number): Promise<{
       });
     }
   });
+}
+
+function buildPrintStatusMessage(result: ReportImageSummary, expectedImageCount: number): string {
+  if (result.timedOut > 0 && result.failed > 0) {
+    return `Print dialog opened while ${result.timedOut} screenshot(s) were still loading and ${result.failed} were unavailable. Each unresolved screenshot is marked beside its finding.`;
+  }
+  if (result.timedOut > 0) {
+    return `Print dialog opened while ${result.timedOut} screenshot(s) were still loading. Each unresolved screenshot is marked with an Evidence still loading notice beside its finding.`;
+  }
+  if (result.failed > 0) {
+    return `Print dialog opened. ${result.failed} linked screenshot(s) are unavailable and marked with an Evidence unavailable warning.`;
+  }
+  if (expectedImageCount > 0) {
+    return `All ${result.loaded} linked screenshot(s) loaded. Print dialog opened.`;
+  }
+  return 'Print dialog opened.';
 }
 
 export function ReportPrintControls({
@@ -104,21 +127,10 @@ export function ReportPrintControls({
     setStatusMessage('Checking linked screenshots before opening the print dialog…');
     try {
       const result = await waitForReportImages(imageWaitTimeoutMs);
-      if (result.timedOut > 0) {
-        setStatusMessage(
-          `Print dialog opened while ${result.timedOut} screenshot(s) were still loading. Unloaded screenshots may not appear in print.`,
-        );
-      } else if (result.failed > 0) {
-        setStatusMessage(
-          `Print dialog opened. ${result.failed} linked screenshot(s) are unavailable and marked with an Evidence unavailable warning.`,
-        );
-      } else if (expectedImageCount > 0) {
-        setStatusMessage(
-          `All ${result.loaded} linked screenshot(s) loaded. Print dialog opened.`,
-        );
-      } else {
-        setStatusMessage('Print dialog opened.');
-      }
+      const nextMessage = buildPrintStatusMessage(result, expectedImageCount);
+      flushSync(() => {
+        setStatusMessage(nextMessage);
+      });
       if (onPrint) {
         onPrint();
       } else if (typeof window !== 'undefined' && typeof window.print === 'function') {

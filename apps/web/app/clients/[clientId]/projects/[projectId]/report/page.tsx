@@ -163,8 +163,8 @@ export default async function ProjectReportPage({ params }: ProjectReportPagePro
             <div className="detail-row">
               <dt className="detail-label">Build / environment</dt>
               <dd className="detail-value">
-                {report.environment.applicationName} v{report.environment.applicationVersion} (
-                {report.environment.nodeEnv})
+                {report.environment.applicationName} · Build:{' '}
+                {report.environment.applicationVersion} ({report.environment.nodeEnv})
               </dd>
             </div>
             {report.client.notes ? (

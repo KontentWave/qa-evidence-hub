@@ -8,6 +8,7 @@ const execFileAsync = promisify(execFile);
 const ownerLogin = process.env.E2E_OWNER_LOGIN ?? 'owner@synthetic.invalid';
 const ownerPassword = process.env.E2E_OWNER_PASSWORD ?? 'SyntheticOwnerPass!2026#Valid';
 const composeProject = process.env.E2E_COMPOSE_PROJECT ?? '';
+const expectedAppVersion = process.env.E2E_EXPECTED_APP_VERSION?.trim() || 'unknown';
 
 function pngChunk(type: string, data: Buffer): Buffer {
   const typeAndData = Buffer.concat([Buffer.from(type, 'ascii'), data]);
@@ -262,6 +263,7 @@ test.describe('@P1-07 @S1 @AC06 @AC07 @AC08 @browser Print layout, failed images
     };
 
     const sharedShotId = await upload('Shared checkout screenshot', [200, 60, 60]);
+    const delayedSuccessShotId = await upload('Delayed loading screenshot', [36, 160, 92]);
     const failingImgShotId = await upload('Runtime failing screenshot', [50, 140, 210]);
 
     const createFinding = async (title: string, evidenceIds: string[]): Promise<string> => {
@@ -285,6 +287,7 @@ test.describe('@P1-07 @S1 @AC06 @AC07 @AC08 @browser Print layout, failed images
 
     const findingAlphaId = await createFinding('Finding Alpha Survives', [
       sharedShotId,
+      delayedSuccessShotId,
       failingImgShotId,
     ]);
     const findingBetaId = await createFinding('Finding Beta Survives', [sharedShotId]);
@@ -292,42 +295,248 @@ test.describe('@P1-07 @S1 @AC06 @AC07 @AC08 @browser Print layout, failed images
     const reportPath = `/clients/${clientId}/projects/${projectId}/report`;
     const projectPath = `/clients/${clientId}/projects/${projectId}`;
 
-    // 1. Intercept failingImgShotId content with 503 to prove Ready rows still degrade to
-    // "Evidence unavailable" in-browser AND remain visible under @media print emulation.
-    const abortRoute = `**/api/v1/evidence/${failingImgShotId}/content`;
-    await page.route(abortRoute, (route) => route.fulfill({ status: 503, body: 'unavailable' }));
-    await page.goto(reportPath);
+    // 1. Hold both delayedSuccessShotId and failingImgShotId beyond the 5-second print-wait timeout
+    // to prove automated print emulation (distinct from human OS print preview) hides the signed-in
+    // login identifier, keeps verified build metadata + report details visible, and displays a
+    // print-visible "Evidence still loading" notice beside each unresolved screenshot for both
+    // Print report button and Ctrl+P beforeprint — then clears on success or switches to
+    // "Evidence unavailable" on 503 with zero stale/double-counted warnings.
+    await page.addInitScript(() => {
+      const win = globalThis as unknown as {
+        __qaehPrintSnapshots: Array<{
+          loadingWarnings: number;
+          unavailableWarnings: number;
+          statusText: string;
+        }>;
+        print: () => void;
+      };
+      win.__qaehPrintSnapshots = [];
+      win.print = () => {
+        const g = globalThis as unknown as {
+          document: {
+            querySelector(sel: string): { textContent: string | null } | null;
+            querySelectorAll(sel: string): ArrayLike<unknown>;
+          };
+        };
+        win.__qaehPrintSnapshots.push({
+          loadingWarnings: g.document.querySelectorAll('[data-evidence-warning="loading"]').length,
+          unavailableWarnings: g.document.querySelectorAll('[data-evidence-warning="unavailable"]')
+            .length,
+          statusText: g.document.querySelector('.no-print [role="status"]')?.textContent ?? '',
+        });
+      };
+    });
+
+    let releaseDelayedSuccess!: () => void;
+    const delayedSuccessGate = new Promise<void>((resolve) => {
+      releaseDelayedSuccess = resolve;
+    });
+    let releaseDelayedFail!: () => void;
+    const delayedFailGate = new Promise<void>((resolve) => {
+      releaseDelayedFail = resolve;
+    });
+
+    const delayedSuccessRoute = `**/api/v1/evidence/${delayedSuccessShotId}/content`;
+    const delayedFailRoute = `**/api/v1/evidence/${failingImgShotId}/content`;
+    await page.route(delayedSuccessRoute, async (route) => {
+      await delayedSuccessGate;
+      await route.continue();
+    });
+    await page.route(delayedFailRoute, async (route) => {
+      await delayedFailGate;
+      await route.fulfill({ status: 503, body: 'unavailable' });
+    });
+
+    await page.goto(reportPath, { waitUntil: 'domcontentloaded' });
 
     await expect(page.getByRole('heading', { name: 'Finding Alpha Survives' })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Finding Beta Survives' })).toBeVisible();
-    const unavailableWarning = page.locator('[data-evidence-warning="unavailable"]').first();
+
+    // Screen mode preserves the normal signed-in owner header and shows verified build identity
+    await expect(page.locator('.owner-meta')).toBeVisible();
+    await expect(page.locator('.owner-meta')).toContainText(ownerLogin);
+    await expect(page.getByText(`Build: ${expectedAppVersion} (production)`)).toBeVisible();
+    expect(expectedAppVersion).not.toBe('0.1.0');
+    await expect(page.getByText('v0.1.0')).toHaveCount(0);
+
+    // Wait for both copies of sharedShotId (Finding Alpha & Finding Beta) to finish loading
+    // while the two held screenshots remain pending
+    const sharedImgs = page.locator(`img[data-evidence-id="${sharedShotId}"]`);
+    await expect(sharedImgs).toHaveCount(2);
+    await expect(sharedImgs.nth(0)).toHaveAttribute('data-load-state', 'loaded');
+    await expect(sharedImgs.nth(1)).toHaveAttribute('data-load-state', 'loaded');
+
+    // Trigger Print report button while both held images exceed the 5-second timeout
+    await page.locator('#print-report-button').click();
+    await expect(page.locator('.no-print [role="status"]')).toContainText(
+      /2 screenshot\(s\) were still loading/i,
+      { timeout: 15_000 },
+    );
+
+    const snapshotAtTimeout = await page.evaluate(
+      () =>
+        (
+          globalThis as unknown as {
+            __qaehPrintSnapshots: Array<{
+              loadingWarnings: number;
+              unavailableWarnings: number;
+              statusText: string;
+            }>;
+          }
+        ).__qaehPrintSnapshots[0],
+    );
+    expect(snapshotAtTimeout).toEqual({
+      loadingWarnings: 2,
+      unavailableWarnings: 0,
+      statusText: expect.stringContaining('2 screenshot(s) were still loading'),
+    });
+
+    // Also verify browser Ctrl+P beforeprint path + @media print emulation (automated emulation,
+    // distinct from human OS print preview)
+    await page.evaluate(() => {
+      (globalThis as unknown as { dispatchEvent(ev: Event): boolean }).dispatchEvent(
+        new Event('beforeprint'),
+      );
+    });
+    await page.emulateMedia({ media: 'print' });
+
+    const printWhileHeld = await page.evaluate(
+      ({ login, delayedId, sharedId }) => {
+        const g = globalThis as unknown as {
+          document: {
+            querySelector(selector: string): {
+              textContent: string | null;
+              getAttribute(name: string): string | null;
+            } | null;
+            querySelectorAll(selector: string): ArrayLike<{ textContent: string | null }>;
+          };
+          getComputedStyle(el: unknown): { display: string };
+        };
+        const isVisible = (el: unknown): boolean => {
+          let cur = el as { parentElement?: unknown } | null;
+          while (cur) {
+            if (g.getComputedStyle(cur).display === 'none') {
+              return false;
+            }
+            cur = (cur.parentElement ?? null) as { parentElement?: unknown } | null;
+          }
+          return true;
+        };
+        const header = g.document.querySelector('.site-header');
+        const noPrint = g.document.querySelector('.no-print');
+        const ownerMeta = g.document.querySelector('.owner-meta');
+        const h1 = g.document.querySelector('h1');
+        const generatedTime = g.document.querySelector('time');
+        const loadingNotice = g.document.querySelector(
+          `[data-evidence-id="${delayedId}"][data-evidence-warning="loading"]`,
+        );
+        const loadingImg = g.document.querySelector(
+          `img[data-evidence-id="${delayedId}"][data-load-state="loading"]`,
+        );
+        const loadedImg = g.document.querySelector(
+          `img[data-evidence-id="${sharedId}"][data-load-state="loaded"]`,
+        );
+        const caption = g.document.querySelector('.evidence-caption');
+        const visibleTextContainsLogin = Array.from(
+          g.document.querySelectorAll('h1, h2, h3, p, dt, dd, li, figcaption, span, strong'),
+        ).some((el) => isVisible(el) && (el.textContent ?? '').includes(login));
+        return {
+          headerDisplay: header ? g.getComputedStyle(header).display : null,
+          noPrintDisplay: noPrint ? g.getComputedStyle(noPrint).display : null,
+          ownerMetaDisplay: ownerMeta ? g.getComputedStyle(ownerMeta).display : null,
+          h1Visible: h1 ? isVisible(h1) : false,
+          generatedTimeVisible: generatedTime ? isVisible(generatedTime) : false,
+          captionVisible: caption ? isVisible(caption) : false,
+          loadingNoticeVisible: loadingNotice ? isVisible(loadingNotice) : false,
+          loadingImgDisplay: loadingImg ? g.getComputedStyle(loadingImg).display : null,
+          loadedImgVisible: loadedImg ? isVisible(loadedImg) : false,
+          visibleTextContainsLogin,
+        };
+      },
+      { login: ownerLogin, delayedId: delayedSuccessShotId, sharedId: sharedShotId },
+    );
+
+    expect(printWhileHeld.headerDisplay).toBe('none');
+    expect(printWhileHeld.noPrintDisplay).toBe('none');
+    expect(printWhileHeld.ownerMetaDisplay).toBe('none');
+    expect(printWhileHeld.visibleTextContainsLogin).toBe(false);
+    expect(printWhileHeld.h1Visible).toBe(true);
+    expect(printWhileHeld.generatedTimeVisible).toBe(true);
+    expect(printWhileHeld.captionVisible).toBe(true);
+    expect(printWhileHeld.loadingNoticeVisible).toBe(true);
+    expect(printWhileHeld.loadingImgDisplay).toBe('none');
+    expect(printWhileHeld.loadedImgVisible).toBe(true);
+
+    // Release delayedSuccessShotId (200 PNG) and delayedFailShotId (503) and verify clean state transitions
+    await page.emulateMedia({ media: 'screen' });
+    releaseDelayedSuccess();
+    releaseDelayedFail();
+
+    const delayedImg = page.locator(`img[data-evidence-id="${delayedSuccessShotId}"]`);
+    await expect(delayedImg).toHaveAttribute('data-load-state', 'loaded');
+    await expect(
+      page.locator(`[data-evidence-id="${delayedSuccessShotId}"][data-evidence-warning="loading"]`),
+    ).toHaveCount(0);
+
+    const unavailableWarning = page.locator(
+      `[data-evidence-id="${failingImgShotId}"][data-evidence-warning="unavailable"]`,
+    );
     await expect(unavailableWarning).toBeVisible();
     await expect(unavailableWarning).toContainText('Evidence unavailable');
+    await expect(page.locator('[data-evidence-warning="loading"]')).toHaveCount(0);
 
-    // Emulate print media (distinct from human OS print preview) to check @media print CSS
-    await page.emulateMedia({ media: 'print' });
-    const printStyles = await page.evaluate(() => {
-      const g = globalThis as unknown as {
-        document: { querySelector(selector: string): unknown | null };
-        getComputedStyle(el: unknown): { display: string };
-      };
-      const header = g.document.querySelector('.site-header');
-      const noPrint = g.document.querySelector('.no-print');
-      const warning = g.document.querySelector('[data-evidence-warning="unavailable"]');
-      const finding = g.document.querySelector('article');
-      return {
-        headerDisplay: header ? g.getComputedStyle(header).display : null,
-        noPrintDisplay: noPrint ? g.getComputedStyle(noPrint).display : null,
-        warningDisplay: warning ? g.getComputedStyle(warning).display : null,
-        findingDisplay: finding ? g.getComputedStyle(finding).display : null,
-      };
+    // Print again after resolution: zero loading warnings, exact 1 unavailable warning, no double-counting
+    await page.locator('#print-report-button').click();
+    await expect(page.locator('.no-print [role="status"]')).toContainText(
+      /1 linked screenshot\(s\) are unavailable/i,
+    );
+    const snapshotAfterResolution = await page.evaluate(
+      () =>
+        (
+          globalThis as unknown as {
+            __qaehPrintSnapshots: Array<{
+              loadingWarnings: number;
+              unavailableWarnings: number;
+              statusText: string;
+            }>;
+          }
+        ).__qaehPrintSnapshots[1],
+    );
+    expect(snapshotAfterResolution).toEqual({
+      loadingWarnings: 0,
+      unavailableWarnings: 1,
+      statusText: expect.stringContaining('1 linked screenshot(s) are unavailable'),
     });
-    expect(printStyles.headerDisplay).toBe('none');
-    expect(printStyles.noPrintDisplay).toBe('none');
-    expect(printStyles.warningDisplay).not.toBe('none');
-    expect(printStyles.findingDisplay).not.toBe('none');
+
+    // Under print emulation after resolution: loaded delayed screenshot + unavailable warning are visible
+    await page.emulateMedia({ media: 'print' });
+    const printAfterResolution = await page.evaluate(
+      ({ delayedId, failedId }) => {
+        const g = globalThis as unknown as {
+          document: { querySelector(selector: string): unknown | null };
+          getComputedStyle(el: unknown): { display: string };
+        };
+        const resolvedImg = g.document.querySelector(
+          `img[data-evidence-id="${delayedId}"][data-load-state="loaded"]`,
+        );
+        const warning = g.document.querySelector(
+          `[data-evidence-id="${failedId}"][data-evidence-warning="unavailable"]`,
+        );
+        const finding = g.document.querySelector('article');
+        return {
+          resolvedImgDisplay: resolvedImg ? g.getComputedStyle(resolvedImg).display : null,
+          warningDisplay: warning ? g.getComputedStyle(warning).display : null,
+          findingDisplay: finding ? g.getComputedStyle(finding).display : null,
+        };
+      },
+      { delayedId: delayedSuccessShotId, failedId: failingImgShotId },
+    );
+    expect(printAfterResolution.resolvedImgDisplay).not.toBe('none');
+    expect(printAfterResolution.warningDisplay).not.toBe('none');
+    expect(printAfterResolution.findingDisplay).not.toBe('none');
     await page.emulateMedia({ media: 'screen' });
-    await page.unroute(abortRoute);
+    await page.unroute(delayedSuccessRoute);
+    await page.unroute(delayedFailRoute);
 
     // 2. Deletion dialog accessibility: safe initial focus on Cancel, Tab/Shift+Tab trap,
     // Escape and Cancel zero-write close + focus restoration back to trigger button.
