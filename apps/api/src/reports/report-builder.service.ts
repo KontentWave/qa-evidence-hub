@@ -21,6 +21,7 @@ import type {
 export const REPORT_SNAPSHOT_NOTE = 'Reflects saved project state at report generation time.';
 export const REPORT_SCOPE_LABEL = 'Project-wide across all sessions and statuses';
 export const REPORT_APPLICATION_NAME = 'QA Evidence Hub';
+export const REPORT_UNKNOWN_APPLICATION_VERSION = 'unknown';
 
 const REPORT_PROBE_CONCURRENCY = 16;
 const REPORT_PROBE_BUDGET_MS = 2_500;
@@ -117,11 +118,6 @@ function emptySeverityCounts(): ReportCountsBySeverityDto {
 
 function emptyStatusCounts(): ReportCountsByStatusDto {
   return { Open: 0, 'Awaiting Retest': 0, 'Verified Fixed': 0, Rejected: 0 };
-}
-
-function resolveApplicationVersion(): string {
-  const fromEnv = process.env.APP_VERSION?.trim() || process.env.npm_package_version?.trim();
-  return fromEnv && fromEnv.length > 0 ? fromEnv : '0.1.0';
 }
 
 function mapEvidenceRowToReportDto(
@@ -426,7 +422,7 @@ export class ReportBuilderService {
       },
       environment: {
         applicationName: REPORT_APPLICATION_NAME,
-        applicationVersion: resolveApplicationVersion(),
+        applicationVersion: this.env.appVersion ?? REPORT_UNKNOWN_APPLICATION_VERSION,
         nodeEnv: this.env.nodeEnv,
       },
       snapshotNote: REPORT_SNAPSHOT_NOTE,

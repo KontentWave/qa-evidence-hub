@@ -152,7 +152,11 @@ jobs:
 
       - name: Build production API and Web runner images once for CI verification
         run: |
-          docker build --target runner -f apps/api/Dockerfile -t "qaeh-ci-api:${GITHUB_SHA}" .
+          SHORT_SHA=$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)
+          docker build --target runner -f apps/api/Dockerfile \
+            --build-arg "APP_VERSION=sha-${SHORT_SHA}" \
+            --build-arg "VCS_REF=${GITHUB_SHA}" \
+            -t "qaeh-ci-api:${GITHUB_SHA}" .
           docker build --target runner -f apps/web/Dockerfile -t "qaeh-ci-web:${GITHUB_SHA}" .
 
       - name: Run F01 and P1-03 container checks (non-root UID, private ports, Nginx auth/HTTPS, volume persistence)

@@ -36,7 +36,7 @@ export function WorkspaceHeader({ heading, owner, breadcrumbs }: WorkspaceHeader
             </nav>
           ) : null}
           <h1>{heading}</h1>
-          <p className="owner-meta">
+          <p className="owner-meta no-print">
             Signed in as <strong>{owner.loginIdentifier}</strong> · Timezone{' '}
             <span>{owner.timezone}</span>
           </p>

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import type { IncomingMessage } from 'node:http';
 import type { Readable } from 'node:stream';
 import {
@@ -49,7 +50,11 @@ import {
   type EvidenceDto,
   type EvidenceListResponseDto,
 } from './evidence.dto';
-import { EVIDENCE_STORAGE_PORT, type EvidenceStoragePort } from './evidence-storage.port';
+import {
+  EVIDENCE_STORAGE_PORT,
+  type EvidenceStoragePort,
+  type StoredFile,
+} from './evidence-storage.port';
 import { EvidenceValidator } from './evidence-validator';
 import {
   MAX_MULTIPART_ENVELOPE_BYTES,
@@ -347,6 +352,10 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
       WHERE "status" = 'PreReceipt'
         AND "lease_expires_at" <= CURRENT_TIMESTAMP
     `.catch(() => undefined);
+    await this.prismaService.client.$executeRaw`
+      DELETE FROM "evidence_staging_leases"
+      WHERE "lease_expires_at" <= CURRENT_TIMESTAMP
+    `.catch(() => undefined);
   }
 
   private cleanupStagedUploads(): Promise<number> {
@@ -372,11 +381,10 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
       FROM "evidence_upload_operations"
       WHERE "lease_expires_at" > CURRENT_TIMESTAMP
          OR ("status" = 'Completed' AND "completed_at" > CURRENT_TIMESTAMP - interval '30 seconds')
-         OR (
-           "status" = 'Completed'
-           AND "updated_at" > "completed_at"
-           AND "updated_at" > CURRENT_TIMESTAMP - (${COMPLETED_RETRY_PROTECTION_MS} * interval '1 millisecond')
-         )
+      UNION
+      SELECT DISTINCT "operation_id" AS "id"
+      FROM "evidence_staging_leases"
+      WHERE "lease_expires_at" > CURRENT_TIMESTAMP
     `;
     if (Array.isArray(activeRows)) {
       for (const row of activeRows) {
@@ -386,6 +394,211 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
       }
     }
     return protectedIds;
+  }
+
+  private async hasActiveStagingLease(operationId: string): Promise<boolean> {
+    const rows = await this.prismaService.client.$queryRaw<Array<{ cnt: number }>>`
+      SELECT COUNT(*)::int AS "cnt"
+      FROM "evidence_staging_leases"
+      WHERE "operation_id" = ${operationId}::uuid
+        AND "lease_expires_at" > CURRENT_TIMESTAMP
+    `;
+    return (rows[0]?.cnt ?? 0) > 0;
+  }
+
+  // Coordinates temporary-file creation with concurrent deletion across processes without
+  // holding a database transaction across multipart streaming:
+  //   Tx1 (<1ms, FOR SHARE): verify eligibility and commit an evidence_staging_leases row.
+  //   Tx2 (<1ms, FOR SHARE): re-verify eligibility and open the empty temp file via O_EXCL.
+  // Because deletion takes FOR UPDATE on evidence_upload_operations when setting canceled_at
+  // and again before settling Deleted, either deletion serializes first (retry rejects before
+  // any file is opened) or Tx2 serializes first (deleter observes the committed staging lease
+  // and stays DeletionPending until the writer stops, removes its file, and releases the lease).
+  private createRetryStagingFence(params: {
+    readonly operationId: string;
+    readonly evidenceId: string;
+    readonly mode: 'completed' | 'unfinished';
+    readonly expectedGeneration?: number;
+  }): {
+    readonly abortSignal: AbortSignal;
+    readonly abortError: () => Error;
+    readonly beforeCreateFile: (tempFilePath: string) => Promise<fsPromises.FileHandle>;
+    readonly release: () => Promise<void>;
+  } {
+    const abortController = new AbortController();
+    let leaseId: string | null = null;
+    let stagingHeartbeat: { stop: () => Promise<void> } | null = null;
+    const leaseMs = this.env.evidenceLeaseDurationMs;
+    const isCompletedMode = params.mode === 'completed';
+
+    const makeNotRetryableError = () =>
+      new EvidenceOperationException({
+        status: HttpStatus.CONFLICT,
+        code: 'OPERATION_NOT_RETRYABLE',
+        message: 'Canceled or deleted upload operations cannot be retried.',
+        operationId: params.operationId,
+        evidenceId: params.evidenceId,
+      });
+
+    const isEligible = (row: {
+      status: string;
+      canceled_at: Date | null;
+      current_generation: number;
+    } | undefined): boolean => {
+      if (!row || row.canceled_at !== null) {
+        return false;
+      }
+      if (isCompletedMode) {
+        return row.status === UploadOperationStatus.Completed;
+      }
+      return (
+        row.status !== UploadOperationStatus.Completed &&
+        row.status !== UploadOperationStatus.DeletionPending &&
+        row.status !== UploadOperationStatus.Deleted &&
+        row.status !== UploadOperationStatus.PreReceipt &&
+        row.current_generation === params.expectedGeneration
+      );
+    };
+
+    const deleteLeaseQuietly = async (id: string): Promise<void> => {
+      await this.prismaService.client.$executeRaw`
+        DELETE FROM "evidence_staging_leases"
+        WHERE "id" = ${id}::uuid
+      `.catch(() => undefined);
+    };
+
+    const beforeCreateFile = async (tempFilePath: string): Promise<fsPromises.FileHandle> => {
+      const candidateLeaseId = crypto.randomUUID();
+
+      await this.prismaService.client.$transaction(async (tx) => {
+        const rows = await tx.$queryRaw<
+          Array<{ status: string; canceled_at: Date | null; current_generation: number }>
+        >`
+          SELECT "status"::text AS "status", "canceled_at", "current_generation"
+          FROM "evidence_upload_operations"
+          WHERE "id" = ${params.operationId}::uuid
+          FOR SHARE
+        `;
+        if (!isEligible(rows[0])) {
+          throw makeNotRetryableError();
+        }
+        await tx.$executeRaw`
+          INSERT INTO "evidence_staging_leases" (
+            "id",
+            "operation_id",
+            "lease_expires_at"
+          ) VALUES (
+            ${candidateLeaseId}::uuid,
+            ${params.operationId}::uuid,
+            CURRENT_TIMESTAMP + (${leaseMs} * interval '1 millisecond')
+          )
+        `;
+      });
+
+      leaseId = candidateLeaseId;
+
+      const openedRef: { handle: fsPromises.FileHandle | null } = { handle: null };
+      try {
+        await this.prismaService.client.$transaction(async (tx) => {
+          const rows = await tx.$queryRaw<
+            Array<{ status: string; canceled_at: Date | null; current_generation: number }>
+          >`
+            SELECT "status"::text AS "status", "canceled_at", "current_generation"
+            FROM "evidence_upload_operations"
+            WHERE "id" = ${params.operationId}::uuid
+            FOR SHARE
+          `;
+          if (!isEligible(rows[0])) {
+            throw makeNotRetryableError();
+          }
+          const leaseRows = await tx.$queryRaw<Array<{ id: string }>>`
+            SELECT "id"
+            FROM "evidence_staging_leases"
+            WHERE "id" = ${candidateLeaseId}::uuid
+              AND "lease_expires_at" > CURRENT_TIMESTAMP
+          `;
+          if (!leaseRows[0]) {
+            throw makeNotRetryableError();
+          }
+          openedRef.handle = await fsPromises.open(tempFilePath, 'wx', 0o600);
+        });
+      } catch (err: unknown) {
+        if (openedRef.handle) {
+          await openedRef.handle.close().catch(() => undefined);
+          openedRef.handle = null;
+          await fsPromises.rm(tempFilePath, { force: true }).catch(() => undefined);
+        }
+        leaseId = null;
+        await deleteLeaseQuietly(candidateLeaseId);
+        throw err;
+      }
+
+      const heartbeatIntervalMs = isCompletedMode
+        ? Math.min(this.env.evidenceLeaseHeartbeatMs, COMPLETED_RETRY_PROTECTION_MS / 4)
+        : this.env.evidenceLeaseHeartbeatMs;
+
+      const expectedGenerationParam = params.expectedGeneration ?? -1;
+      stagingHeartbeat = this.startHeartbeat(async () => {
+        const renewed = await this.prismaService.client.$queryRaw<
+          Array<{ status: string; canceled_at: Date | null; current_generation: number }>
+        >`
+          UPDATE "evidence_staging_leases" AS l
+          SET
+            "lease_expires_at" = CASE
+              WHEN op."canceled_at" IS NULL AND (
+                (${isCompletedMode} AND op."status" = 'Completed')
+                OR (
+                  NOT ${isCompletedMode}
+                  AND op."status" NOT IN ('Completed', 'DeletionPending', 'Deleted', 'PreReceipt')
+                  AND op."current_generation" = ${expectedGenerationParam}
+                )
+              )
+                THEN CURRENT_TIMESTAMP + (${leaseMs} * interval '1 millisecond')
+              ELSE l."lease_expires_at"
+            END,
+            "updated_at" = CURRENT_TIMESTAMP
+          FROM "evidence_upload_operations" AS op
+          WHERE l."id" = ${candidateLeaseId}::uuid
+            AND op."id" = l."operation_id"
+          RETURNING op."status"::text AS "status", op."canceled_at", op."current_generation"
+        `;
+        const opState = renewed[0];
+        if (!isEligible(opState)) {
+          abortController.abort();
+          return;
+        }
+        if (isCompletedMode) {
+          await this.prismaService.client.$executeRaw`
+            UPDATE "evidence_upload_operations"
+            SET "updated_at" = CURRENT_TIMESTAMP
+            WHERE "id" = ${params.operationId}::uuid
+              AND "status" = 'Completed'
+              AND "canceled_at" IS NULL
+          `;
+        }
+      }, heartbeatIntervalMs);
+
+      return openedRef.handle!;
+    };
+
+    const release = async (): Promise<void> => {
+      if (stagingHeartbeat) {
+        await stagingHeartbeat.stop();
+        stagingHeartbeat = null;
+      }
+      if (leaseId) {
+        const toDelete = leaseId;
+        leaseId = null;
+        await deleteLeaseQuietly(toDelete);
+      }
+    };
+
+    return {
+      abortSignal: abortController.signal,
+      abortError: makeNotRetryableError,
+      beforeCreateFile,
+      release,
+    };
   }
 
   public onModuleDestroy(): void {
@@ -419,22 +632,16 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
     );
   }
 
-  // The mark is committed before the retry stages its file, just as a lease is for an unfinished operation, so a
-  // cleanup that lists the staging directory and then resolves ownership always sees it.
-  private async markCompletedRetryActive(
-    operationId: string,
-  ): Promise<{ stop: () => Promise<void> }> {
-    const touch = () => this.prismaService.client.$executeRaw`
+  // Records retry admission for a Completed operation before the first file part arrives.
+  // Actual staging-file protection and deletion coordination are enforced by evidence_staging_leases.
+  private async markCompletedRetryActive(operationId: string): Promise<void> {
+    await this.prismaService.client.$executeRaw`
       UPDATE "evidence_upload_operations"
       SET "updated_at" = CURRENT_TIMESTAMP
       WHERE "id" = ${operationId}::uuid
         AND "status" = 'Completed'
+        AND "canceled_at" IS NULL
     `;
-    await touch();
-    return this.startHeartbeat(
-      touch,
-      Math.min(this.env.evidenceLeaseHeartbeatMs, COMPLETED_RETRY_PROTECTION_MS / 4),
-    );
   }
 
   private startHeartbeat(
@@ -870,13 +1077,21 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
       existingOp.status === UploadOperationStatus.Completed &&
       existingOp.evidence.state === EvidenceState.Ready
     ) {
-      const activeMark = await this.markCompletedRetryActive(operationId);
+      await this.markCompletedRetryActive(operationId);
+      const stagingFence = this.createRetryStagingFence({
+        operationId,
+        evidenceId: existingOp.evidence.id,
+        mode: 'completed',
+      });
       try {
         const receivedCompleted = await readSingleFileMultipartRequest(req, this.tempManager, {
           allowedFields: RETRY_ALLOWED_FIELDS,
           maxFileBytes: this.env.evidenceMaxBytes,
           maxReservedBytes: this.env.evidenceMaxBytes,
           operationId,
+          beforeCreateFile: stagingFence.beforeCreateFile,
+          abortSignal: stagingFence.abortSignal,
+          abortError: stagingFence.abortError,
         });
         try {
           const validated = await this.validator.validateScreenshotFile(
@@ -920,7 +1135,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           await receivedCompleted.cleanup();
         }
       } finally {
-        await activeMark.stop();
+        await stagingFence.release();
       }
     }
 
@@ -1092,6 +1307,12 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
       });
 
     const heartbeat = this.startLeaseHeartbeat(operationId, generation);
+    const stagingFence = this.createRetryStagingFence({
+      operationId,
+      evidenceId,
+      mode: 'unfinished',
+      expectedGeneration: generation,
+    });
     try {
       let received: Awaited<ReturnType<typeof readSingleFileMultipartRequest>>;
       try {
@@ -1100,8 +1321,12 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           maxFileBytes: this.env.evidenceMaxBytes,
           maxReservedBytes: this.env.evidenceMaxBytes,
           operationId,
+          beforeCreateFile: stagingFence.beforeCreateFile,
+          abortSignal: stagingFence.abortSignal,
+          abortError: stagingFence.abortError,
         });
       } catch (err: unknown) {
+        await heartbeat.stop();
         await this.markPreWriteRetryRejected(
           operationId,
           evidenceId,
@@ -1117,6 +1342,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
         try {
           validated = await this.validator.validateScreenshotFile(received.tempFilePath);
         } catch (err: unknown) {
+          await heartbeat.stop();
           await this.markPreWriteRetryRejected(
             operationId,
             evidenceId,
@@ -1132,6 +1358,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           validated.byteSize !== expectedByteSize ||
           validated.mimeType !== expectedMimeType
         ) {
+          await heartbeat.stop();
           await this.markPreWriteRetryRejected(
             operationId,
             evidenceId,
@@ -1164,6 +1391,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
         await received.cleanup();
       }
     } finally {
+      await stagingFence.release();
       await heartbeat.stop();
     }
   }
@@ -1195,6 +1423,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           "settled_at" = CURRENT_TIMESTAMP,
           "failure_code" = ${failureCode}
         WHERE "id" = ${attemptId}::uuid
+          AND "state" = 'InFlight'::"upload_attempt_state"
       `;
 
       const lockedOp = lockedOps[0];
@@ -1289,6 +1518,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
         preWriteOp.canceledAt !== null ||
         preWriteOp.currentGeneration !== params.generation
       ) {
+        await params.heartbeat.stop();
         await this.prismaService.client.$executeRaw`
           UPDATE "evidence_upload_attempts"
           SET
@@ -1296,6 +1526,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
             "settled_at" = CURRENT_TIMESTAMP,
             "failure_code" = 'CANCELED_BEFORE_WRITE'
           WHERE "id" = ${params.attemptId}::uuid
+            AND "state" = 'InFlight'::"upload_attempt_state"
         `;
         throw new EvidenceOperationException({
           status: HttpStatus.CONFLICT,
@@ -1308,12 +1539,36 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
 
       let reconciledExisting = false;
       if (params.generation > 1) {
-        const locatedBeforePut = await this.storage.locate(params.storageKey);
+        let locatedBeforePut: StoredFile | null;
+        try {
+          locatedBeforePut = await this.storage.locate(params.storageKey, {
+            signal: abortController.signal,
+          });
+        } catch {
+          await params.heartbeat.stop();
+          await this.markPreWriteRetryRejected(
+            params.operationId,
+            params.evidenceId,
+            params.attemptId,
+            params.generation,
+            'PRE_WRITE_LOOKUP_FAILED',
+          );
+          throw new EvidenceOperationException({
+            status: HttpStatus.SERVICE_UNAVAILABLE,
+            code: 'STORAGE_UNAVAILABLE',
+            message:
+              'Evidence storage lookup failed before retrying upload. Retry or discard this operation.',
+            operationId: params.operationId,
+            evidenceId: params.evidenceId,
+            state: EvidenceState.Failed,
+          });
+        }
         if (locatedBeforePut !== null) {
           if (
             locatedBeforePut.sha256 !== params.expectedSha256 ||
             locatedBeforePut.byteSize !== params.expectedByteSize
           ) {
+            await params.heartbeat.stop();
             await this.recordAttemptOutcomeAndDormantFail({
               operationId: params.operationId,
               evidenceId: params.evidenceId,
@@ -1351,6 +1606,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
               AND "state" = 'Uncertain'
           `;
           if ((priorUncertain[0]?.cnt ?? 0) > 0) {
+            await params.heartbeat.stop();
             await this.recordAttemptOutcomeAndDormantFail({
               operationId: params.operationId,
               evidenceId: params.evidenceId,
@@ -1427,8 +1683,34 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           }
 
           if (error instanceof StoragePreconditionFailedError) {
-            const located = await this.storage.locate(params.storageKey);
+            let located: StoredFile | null;
+            try {
+              located = await this.storage.locate(params.storageKey, {
+                signal: abortController.signal,
+              });
+            } catch {
+              await params.heartbeat.stop();
+              await this.recordAttemptOutcomeAndDormantFail({
+                operationId: params.operationId,
+                evidenceId: params.evidenceId,
+                attemptId: params.attemptId,
+                generation: params.generation,
+                attemptState: UploadAttemptState.Uncertain,
+                failureCode: 'PRECONDITION_412_LOOKUP_FAILED',
+                canReleaseQuotaIfAlone: false,
+              });
+              throw new EvidenceOperationException({
+                status: HttpStatus.SERVICE_UNAVAILABLE,
+                code: 'STORAGE_UNAVAILABLE',
+                message:
+                  'Storage reported a conditional conflict and follow-up lookup failed. Retry or reconcile.',
+                operationId: params.operationId,
+                evidenceId: params.evidenceId,
+                state: EvidenceState.Failed,
+              });
+            }
             if (!located) {
+              await params.heartbeat.stop();
               await this.recordAttemptOutcomeAndDormantFail({
                 operationId: params.operationId,
                 evidenceId: params.evidenceId,
@@ -2423,6 +2705,16 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
       };
     }
 
+    if (await this.hasActiveStagingLease(operationId)) {
+      return {
+        operationId,
+        evidenceId,
+        state: 'DeletionPending',
+        quotaReleased: false,
+        deletedAt: null,
+      };
+    }
+
     let resolvedProviderFileId = providerFileId ?? null;
     if (providerFileId === undefined) {
       const evRows = await this.prismaService.client.$queryRaw<
@@ -2515,6 +2807,25 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
       if ((remainingUnsettled[0]?.cnt ?? 0) > 0) {
         return { settled: false as const, deletedAt: null };
       }
+
+      const activeStagingLeases = await tx.$queryRaw<Array<{ cnt: number }>>`
+        SELECT COUNT(*)::int AS "cnt"
+        FROM "evidence_staging_leases"
+        WHERE "operation_id" = ${operationId}::uuid
+          AND "lease_expires_at" > CURRENT_TIMESTAMP
+      `;
+      if (
+        (activeStagingLeases[0]?.cnt ?? 0) > 0 ||
+        this.tempManager.hasActiveFilesForOperation(operationId) ||
+        (await this.tempManager.hasFilesForOperation(operationId))
+      ) {
+        return { settled: false as const, deletedAt: null };
+      }
+
+      await tx.$executeRaw`
+        DELETE FROM "evidence_staging_leases"
+        WHERE "operation_id" = ${operationId}::uuid
+      `;
 
       const deletedRows = await tx.$queryRaw<Array<{ deleted_at: Date }>>`
         UPDATE "evidence"
@@ -2943,6 +3254,10 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
               AND "lease_expires_at" <= CURRENT_TIMESTAMP
           `;
       prunedPreReceiptCount = Number(pruned);
+      await this.prismaService.client.$executeRaw`
+        DELETE FROM "evidence_staging_leases"
+        WHERE "lease_expires_at" <= CURRENT_TIMESTAMP
+      `;
       if (!filterOperationId) {
         cleanedTempFilesCount = await this.cleanupStagedUploads();
       }
@@ -3021,11 +3336,10 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
 
       if (op.canceled_at !== null || op.status === UploadOperationStatus.DeletionPending) {
         if (dryRun) {
-          const wouldSettle = await this.canSettleDeletionPendingAttempts(
-            op.id,
-            op.storage_key,
-            true,
-          );
+          const wouldSettle =
+            !(await this.hasActiveStagingLease(op.id)) &&
+            !this.tempManager.hasActiveFilesForOperation(op.id) &&
+            (await this.canSettleDeletionPendingAttempts(op.id, op.storage_key, true));
           if (wouldSettle) {
             completedDeletions.push(op.id);
           } else {

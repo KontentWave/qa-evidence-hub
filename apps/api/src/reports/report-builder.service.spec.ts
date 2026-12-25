@@ -309,9 +309,10 @@ describe('ReportBuilderService (P1-07)', () => {
     expect(report.scope.type).toBe('project');
     expect(report.environment).toEqual({
       applicationName: 'QA Evidence Hub',
-      applicationVersion: expect.any(String),
+      applicationVersion: 'unknown',
       nodeEnv: 'test',
     });
+    expect(report.environment.applicationVersion).not.toBe('0.1.0');
     expect('storageProvider' in report.environment).toBe(false);
 
     const f1Links = report.findings[0]!.evidenceLinks;
@@ -332,6 +333,73 @@ describe('ReportBuilderService (P1-07)', () => {
     expect(deletedEvidence.sessionPurpose).toBeNull();
     expect(deletedEvidence.deletedAt).toBe(now.toISOString());
     expect(JSON.stringify(report)).not.toContain('LEAKED_');
+  });
+
+  it('reports verified APP_VERSION when supplied and explicit unknown when absent (never 0.1.0 or npm_package_version)', async () => {
+    const now = new Date('2026-12-24T12:00:00.000Z');
+    const storage: EvidenceStoragePort = {
+      putOnce: vi.fn(),
+      locate: vi.fn(),
+      read: vi.fn(),
+      delete: vi.fn(),
+    };
+    const header = [
+      {
+        snapshotAt: now,
+        clientId: CLIENT_ID,
+        clientName: 'Client',
+        clientNotes: null,
+        projectId: PROJECT_ID,
+        projectName: 'Proj',
+        projectStatus: 'Active',
+        projectDescription: null,
+        projectTestingContext: null,
+        projectInstructions: null,
+        projectCreatedAt: now,
+        projectUpdatedAt: now,
+      },
+    ];
+
+    const previousNpmVersion = process.env.npm_package_version;
+    process.env.npm_package_version = '0.1.0';
+    try {
+      const missingVersionEnv = validateApiEnv({
+        NODE_ENV: 'test',
+        DATABASE_URL: 'postgresql://qaeh:synthetic@localhost:5432/qaeh',
+        TRUST_PROXY: 'false',
+        APP_ORIGIN: 'http://127.0.0.1:8080',
+        EVIDENCE_STORAGE_PROVIDER: 'fake',
+      });
+      const { prisma: prismaMissing } = createPrismaMock({ header });
+      const missingReport = await new ReportBuilderService(
+        prismaMissing,
+        storage,
+        missingVersionEnv,
+      ).buildProjectReport(ACTOR, CLIENT_ID, PROJECT_ID);
+      expect(missingReport.environment.applicationVersion).toBe('unknown');
+
+      const suppliedVersionEnv = validateApiEnv({
+        NODE_ENV: 'test',
+        DATABASE_URL: 'postgresql://qaeh:synthetic@localhost:5432/qaeh',
+        TRUST_PROXY: 'false',
+        APP_ORIGIN: 'http://127.0.0.1:8080',
+        APP_VERSION: 'sha-ff9f2bdbd562',
+        EVIDENCE_STORAGE_PROVIDER: 'fake',
+      });
+      const { prisma: prismaSupplied } = createPrismaMock({ header });
+      const suppliedReport = await new ReportBuilderService(
+        prismaSupplied,
+        storage,
+        suppliedVersionEnv,
+      ).buildProjectReport(ACTOR, CLIENT_ID, PROJECT_ID);
+      expect(suppliedReport.environment.applicationVersion).toBe('sha-ff9f2bdbd562');
+    } finally {
+      if (previousNpmVersion === undefined) {
+        delete process.env.npm_package_version;
+      } else {
+        process.env.npm_package_version = previousNpmVersion;
+      }
+    }
   });
 
   it('marks Ready evidence unavailable when storage.locate throws or when providerFileId is null', async () => {
