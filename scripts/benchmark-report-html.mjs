@@ -144,10 +144,33 @@ async function main() {
 
   try {
     if (!usingPrebuilt) {
+      let appVersionArg = '';
+      let vcsRefArg = '';
+      try {
+        const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot });
+        const fullSha = stdout.trim();
+        if (/^[0-9a-f]{40}$/i.test(fullSha)) {
+          vcsRefArg = fullSha.toLowerCase();
+          appVersionArg = `sha-${vcsRefArg.slice(0, 12)}`;
+        }
+      } catch {
+        // Non-git export leaves APP_VERSION empty so the API explicitly reports "unknown".
+      }
       await Promise.all([
         execFileAsync(
           'docker',
-          ['build', '--target', 'runner', '-f', 'apps/api/Dockerfile', '-t', apiTag, '.'],
+          [
+            'build',
+            '--target',
+            'runner',
+            '-f',
+            'apps/api/Dockerfile',
+            ...(appVersionArg ? ['--build-arg', `APP_VERSION=${appVersionArg}`] : []),
+            ...(vcsRefArg ? ['--build-arg', `VCS_REF=${vcsRefArg}`] : []),
+            '-t',
+            apiTag,
+            '.',
+          ],
           { cwd: repoRoot, maxBuffer: 20 * 1024 * 1024 },
         ),
         execFileAsync(

@@ -622,4 +622,62 @@ describe('report-snapshot integration (P1-07 AC06/AC07)', () => {
     expect(afterLogout.status).toBe(401);
     expect(JSON.stringify(afterLogout.body)).not.toContain('Alpha Only Finding');
   });
+
+  it('returns supplied APP_VERSION through the HTTP report endpoint and explicit unknown when APP_VERSION is absent', async () => {
+    const project = await createProject(ownerA, 'Build Metadata Project', { sessionCount: 1 });
+
+    const suppliedRes = await read(
+      ownerA,
+      `/api/v1/clients/${project.clientId}/projects/${project.projectId}/report`,
+    );
+    expect(suppliedRes.status).toBe(200);
+    expect(suppliedRes.body.environment).toEqual({
+      applicationName: 'QA Evidence Hub',
+      applicationVersion: '1.0.7-test',
+      nodeEnv: 'test',
+    });
+
+    // Spin up a second Nest app without APP_VERSION while npm_package_version is 0.1.0 to prove
+    // real HTTP output reports explicit "unknown" instead of "0.1.0".
+    const prevNpmVersion = process.env.npm_package_version;
+    process.env.npm_package_version = '0.1.0';
+    let unversionedApp: NestExpressApplication | null = null;
+    try {
+      const envWithoutVersion = validateApiEnv({
+        NODE_ENV: 'test',
+        PORT: '0',
+        DATABASE_URL: databaseUrl,
+        TRUST_PROXY: 'false',
+        APP_ORIGIN,
+        EVIDENCE_STORAGE_PROVIDER: 'fake',
+        EVIDENCE_FAKE_STORAGE_DIR: fakeDir,
+        EVIDENCE_TEMP_DIR: path.join(tmpRoot, 'temp-uploads-unversioned'),
+        AUTH_LOGIN_IP_LIMIT: '1000',
+        AUTH_LOGIN_ACCOUNT_LIMIT: '1000',
+      });
+      const mod = await Test.createTestingModule({
+        imports: [AppModule.register(envWithoutVersion)],
+      }).compile();
+      unversionedApp = mod.createNestApplication<NestExpressApplication>({ logger: false });
+      configureApp(unversionedApp, envWithoutVersion, { mountSwaggerUi: false });
+      await unversionedApp.init();
+
+      const missingRes = await request(unversionedApp.getHttpServer())
+        .get(`/api/v1/clients/${project.clientId}/projects/${project.projectId}/report`)
+        .set('Cookie', cookieHeader(ownerA.jar));
+      expect(missingRes.status).toBe(200);
+      expect(missingRes.body.environment).toEqual({
+        applicationName: 'QA Evidence Hub',
+        applicationVersion: 'unknown',
+        nodeEnv: 'test',
+      });
+    } finally {
+      await unversionedApp?.close();
+      if (prevNpmVersion === undefined) {
+        delete process.env.npm_package_version;
+      } else {
+        process.env.npm_package_version = prevNpmVersion;
+      }
+    }
+  });
 });

@@ -17,9 +17,16 @@ RUN pnpm --filter @qa-evidence-hub/api build && CI=true pnpm prune --prod --igno
 
 FROM node:24.24.0-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS runner
 
+ARG APP_VERSION=
+ARG VCS_REF=
+
 WORKDIR /app
 ENV NODE_ENV=production
 ENV API_PORT=3001
+ENV APP_VERSION=${APP_VERSION}
+
+LABEL org.opencontainers.image.version="${APP_VERSION}" \
+  org.opencontainers.image.revision="${VCS_REF}"
 
 RUN DEBIAN_FRONTEND=noninteractive apt-get update \
   && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \

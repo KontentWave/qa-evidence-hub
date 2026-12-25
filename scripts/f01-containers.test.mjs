@@ -274,10 +274,33 @@ test(
 
     // 1. Build production API and Web images from Dockerfiles (unless prebuilt image refs are supplied).
     if (!usingPrebuilt) {
+      let appVersionArg = '';
+      let vcsRefArg = '';
+      try {
+        const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot });
+        const fullSha = stdout.trim();
+        if (/^[0-9a-f]{40}$/i.test(fullSha)) {
+          vcsRefArg = fullSha.toLowerCase();
+          appVersionArg = `sha-${vcsRefArg.slice(0, 12)}`;
+        }
+      } catch {
+        // Non-git export leaves APP_VERSION empty so the API explicitly reports "unknown".
+      }
       await Promise.all([
         execFileAsync(
           'docker',
-          ['build', '--target', 'runner', '-f', 'apps/api/Dockerfile', '-t', apiTag, '.'],
+          [
+            'build',
+            '--target',
+            'runner',
+            '-f',
+            'apps/api/Dockerfile',
+            ...(appVersionArg ? ['--build-arg', `APP_VERSION=${appVersionArg}`] : []),
+            ...(vcsRefArg ? ['--build-arg', `VCS_REF=${vcsRefArg}`] : []),
+            '-t',
+            apiTag,
+            '.',
+          ],
           { cwd: repoRoot, maxBuffer: 20 * 1024 * 1024 },
         ),
         execFileAsync(
@@ -979,7 +1002,7 @@ test(
     ]);
     assert.equal(
       publicTablesOut.stdout.trim(),
-      '_prisma_migrations,auth_sessions,clients,evidence,evidence_links,evidence_upload_attempts,evidence_upload_operations,finding_events,findings,owners,projects,test_sessions',
+      '_prisma_migrations,auth_sessions,clients,evidence,evidence_links,evidence_staging_leases,evidence_upload_attempts,evidence_upload_operations,finding_events,findings,owners,projects,test_sessions',
     );
 
     // 7b. Verify Secure cookie issuance and transport enforcement through Nginx with test-only HTTPS.

@@ -153,7 +153,10 @@ jobs:
               echo "Partial sha-${SHORT_SHA} state detected (api=${EXISTING_API_DIGEST:-missing}, web=${EXISTING_WEB_DIGEST:-missing}); refusing inconsistent overwrite." >&2
               exit 1
             fi
-            docker build --target runner -f apps/api/Dockerfile -t "${API_SHA_TAG}" .
+            docker build --target runner -f apps/api/Dockerfile \
+              --build-arg "APP_VERSION=sha-${SHORT_SHA}" \
+              --build-arg "VCS_REF=${GITHUB_SHA}" \
+              -t "${API_SHA_TAG}" .
             docker build --target runner -f apps/web/Dockerfile -t "${WEB_SHA_TAG}" .
           fi
 

@@ -29,6 +29,7 @@ export interface ApiEnv {
   readonly nodeEnv: NodeEnv;
   readonly apiPort: number;
   readonly appOrigin: string;
+  readonly appVersion: string | null;
   readonly databaseUrl: string;
   readonly databasePoolMax: number;
   readonly postgresMaxConnections: number;
@@ -82,6 +83,24 @@ const HOSTNAME_LABEL_REGEX =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 
 const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+const APP_VERSION_REGEX = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/;
+
+function parseOptionalAppVersion(raw: string | undefined, issues: string[]): string | null {
+  if (raw === undefined) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    return null;
+  }
+  if (!APP_VERSION_REGEX.test(trimmed)) {
+    issues.push(
+      'APP_VERSION must be 1..128 characters starting with an alphanumeric character and containing only [A-Za-z0-9._+-]',
+    );
+    return null;
+  }
+  return trimmed;
+}
 
 function parseBoundedInt(
   raw: string | undefined,
@@ -469,6 +488,7 @@ export function validateApiEnv(rawEnv: Record<string, string | undefined>): ApiE
 
   const apiPort = parseBoundedInt(rawEnv.API_PORT, 3001, 'API_PORT', 1, 65535, issues);
   const appOrigin = validateAppOrigin(rawEnv.APP_ORIGIN, nodeEnv, issues);
+  const appVersion = parseOptionalAppVersion(rawEnv.APP_VERSION, issues);
   const databaseUrl = validateDatabaseUrl(rawEnv.DATABASE_URL, issues);
   const postgresMaxConnections = parseBoundedInt(
     rawEnv.POSTGRES_MAX_CONNECTIONS,
@@ -653,6 +673,7 @@ export function validateApiEnv(rawEnv: Record<string, string | undefined>): ApiE
     nodeEnv,
     apiPort,
     appOrigin,
+    appVersion,
     databaseUrl,
     databasePoolMax,
     postgresMaxConnections,

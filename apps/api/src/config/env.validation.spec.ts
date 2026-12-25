@@ -218,4 +218,29 @@ describe('validateApiEnv', () => {
     expect((caught as Error).message).not.toContain(leakedEndpointCred);
     expect((caught as Error).message).not.toContain('bad.r2.cloudflarestorage.com');
   });
+
+  it('parses optional APP_VERSION cleanly and rejects malformed build identifiers', () => {
+    expect(validateApiEnv(validBaseEnv).appVersion).toBeNull();
+    expect(validateApiEnv({ ...validBaseEnv, APP_VERSION: '   ' }).appVersion).toBeNull();
+    expect(
+      validateApiEnv({ ...validBaseEnv, APP_VERSION: 'sha-ff9f2bdbd562' }).appVersion,
+    ).toBe('sha-ff9f2bdbd562');
+    expect(
+      validateApiEnv({ ...validBaseEnv, APP_VERSION: 'v1.2.3+build.4' }).appVersion,
+    ).toBe('v1.2.3+build.4');
+
+    for (const invalid of [
+      '-leading-dash',
+      'bad version with spaces',
+      'v1.0<script>',
+      'a'.repeat(129),
+    ]) {
+      expect(() =>
+        validateApiEnv({
+          ...validBaseEnv,
+          APP_VERSION: invalid,
+        }),
+      ).toThrow(/APP_VERSION/);
+    }
+  });
 });

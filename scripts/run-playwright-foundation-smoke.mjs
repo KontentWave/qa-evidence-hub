@@ -105,6 +105,39 @@ async function runPlaywrightAgainstOrigin(baseOrigin, extraEnv = {}) {
   );
 }
 
+async function resolveGitBuildMetadata() {
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot });
+    const fullSha = stdout.trim();
+    if (/^[0-9a-f]{40}$/i.test(fullSha)) {
+      return {
+        appVersion: `sha-${fullSha.slice(0, 12).toLowerCase()}`,
+        vcsRef: fullSha.toLowerCase(),
+      };
+    }
+  } catch {
+    // Non-git export: leave APP_VERSION empty so the API explicitly reports "unknown".
+  }
+  return { appVersion: '', vcsRef: '' };
+}
+
+async function readImageAppVersion(imageRef) {
+  const { stdout } = await execFileAsync('docker', [
+    'image',
+    'inspect',
+    imageRef,
+    '--format',
+    '{{range .Config.Env}}{{println .}}{{end}}',
+  ]);
+  for (const line of stdout.split(/\r?\n/)) {
+    if (line.startsWith('APP_VERSION=')) {
+      const value = line.slice('APP_VERSION='.length).trim();
+      return value.length > 0 ? value : 'unknown';
+    }
+  }
+  return 'unknown';
+}
+
 async function main() {
   if (process.env.PLAYWRIGHT_BASE_URL) {
     await runPlaywrightAgainstOrigin(process.env.PLAYWRIGHT_BASE_URL);
@@ -155,12 +188,21 @@ async function main() {
 
   try {
     if (!usingPrebuilt) {
+      const buildMeta = await resolveGitBuildMetadata();
+      const apiBuildArgs = [
+        'build',
+        '--target',
+        'runner',
+        '-f',
+        'apps/api/Dockerfile',
+        ...(buildMeta.appVersion ? ['--build-arg', `APP_VERSION=${buildMeta.appVersion}`] : []),
+        ...(buildMeta.vcsRef ? ['--build-arg', `VCS_REF=${buildMeta.vcsRef}`] : []),
+        '-t',
+        apiTag,
+        '.',
+      ];
       await Promise.all([
-        execFileAsync(
-          'docker',
-          ['build', '--target', 'runner', '-f', 'apps/api/Dockerfile', '-t', apiTag, '.'],
-          { cwd: repoRoot, maxBuffer: 20 * 1024 * 1024 },
-        ),
+        execFileAsync('docker', apiBuildArgs, { cwd: repoRoot, maxBuffer: 20 * 1024 * 1024 }),
         execFileAsync(
           'docker',
           ['build', '--target', 'runner', '-f', 'apps/web/Dockerfile', '-t', webTag, '.'],
@@ -169,9 +211,10 @@ async function main() {
       ]);
     }
 
-    const [apiInspectOut, webInspectOut] = await Promise.all([
+    const [apiInspectOut, webInspectOut, expectedAppVersion] = await Promise.all([
       execFileAsync('docker', ['image', 'inspect', apiTag, '--format', '{{.Id}}']),
       execFileAsync('docker', ['image', 'inspect', webTag, '--format', '{{.Id}}']),
+      readImageAppVersion(apiTag),
     ]);
     apiImageId = apiInspectOut.stdout.trim();
     webImageId = webInspectOut.stdout.trim();
@@ -231,6 +274,7 @@ async function main() {
       E2E_OWNER_LOGIN: ownerLogin,
       E2E_OWNER_PASSWORD: ownerPassword,
       E2E_COMPOSE_PROJECT: project,
+      E2E_EXPECTED_APP_VERSION: expectedAppVersion,
     });
   } finally {
     await compose(['down', '-v', '--remove-orphans']).catch(() => undefined);

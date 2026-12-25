@@ -40,6 +40,7 @@ services:
     environment:
       NODE_ENV: production
       API_PORT: 3001
+      # APP_VERSION is baked into API_IMAGE at build time (ARG APP_VERSION); leave unset here so the image value is preserved and missing builds report "unknown".
       APP_ORIGIN: ${APP_ORIGIN:-http://127.0.0.1:${NGINX_HTTP_PORT:-8080}}
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
       DATABASE_POOL_MAX: ${DATABASE_POOL_MAX:-10}
