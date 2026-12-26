@@ -1442,7 +1442,16 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
         SELECT COUNT(*)::int AS "cnt"
         FROM "evidence_upload_attempts"
         WHERE "operation_id" = ${operationId}::uuid
-          AND "state" IN ('Committed', 'Uncertain', 'InFlight')
+          AND (
+            "state" IN ('Committed', 'Uncertain', 'InFlight')
+            OR "failure_code" IN (
+              'PRECONDITION_412_ALREADY_COMMITTED',
+              'PRECONDITION_412_LOOKUP_FAILED',
+              'PRECONDITION_412_MISSING_HEAD',
+              'RECONCILED_EXISTING_OBJECT',
+              'INTEGRITY_MISMATCH'
+            )
+          )
       `;
       const shouldReleaseQuota = (otherUnresolved[0]?.cnt ?? 0) === 0;
 
@@ -1574,7 +1583,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
               evidenceId: params.evidenceId,
               attemptId: params.attemptId,
               generation: params.generation,
-              attemptState: UploadAttemptState.Committed,
+              attemptState: UploadAttemptState.RejectedNoCommit,
               failureCode: 'INTEGRITY_MISMATCH',
               canReleaseQuotaIfAlone: false,
             });
@@ -1593,6 +1602,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           await this.settleReconciledExistingAttempt(
             params.operationId,
             params.attemptId,
+            params.generation,
             'RECONCILED_EXISTING_OBJECT',
           );
         } else {
@@ -1647,6 +1657,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
             stored.sha256 !== params.expectedSha256 ||
             (stored.byteSize !== null && stored.byteSize !== params.expectedByteSize)
           ) {
+            await params.heartbeat.stop();
             await this.recordAttemptOutcomeAndDormantFail({
               operationId: params.operationId,
               evidenceId: params.evidenceId,
@@ -1672,8 +1683,9 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
             UPDATE "evidence_upload_attempts"
             SET
               "state" = 'Committed'::"upload_attempt_state",
-              "settled_at" = CURRENT_TIMESTAMP
+              "settled_at" = COALESCE("settled_at", CURRENT_TIMESTAMP)
             WHERE "id" = ${params.attemptId}::uuid
+              AND "state" IN ('InFlight', 'Uncertain')
           `;
         } catch (error: unknown) {
           readStream.destroy();
@@ -1689,13 +1701,16 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
                 signal: abortController.signal,
               });
             } catch {
+              // HTTP 412 on If-None-Match: * proves this attempt did not write; only the existing
+              // object's metadata is temporarily unreadable, so settle this attempt RejectedNoCommit
+              // while retaining quota and leaving any prior Committed/Uncertain attempt intact.
               await params.heartbeat.stop();
               await this.recordAttemptOutcomeAndDormantFail({
                 operationId: params.operationId,
                 evidenceId: params.evidenceId,
                 attemptId: params.attemptId,
                 generation: params.generation,
-                attemptState: UploadAttemptState.Uncertain,
+                attemptState: UploadAttemptState.RejectedNoCommit,
                 failureCode: 'PRECONDITION_412_LOOKUP_FAILED',
                 canReleaseQuotaIfAlone: false,
               });
@@ -1710,13 +1725,15 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
               });
             }
             if (!located) {
+              // HTTP 412 proves this attempt did not write, but missing HEAD metadata cannot
+              // establish Ready or release quota.
               await params.heartbeat.stop();
               await this.recordAttemptOutcomeAndDormantFail({
                 operationId: params.operationId,
                 evidenceId: params.evidenceId,
                 attemptId: params.attemptId,
                 generation: params.generation,
-                attemptState: UploadAttemptState.Uncertain,
+                attemptState: UploadAttemptState.RejectedNoCommit,
                 failureCode: 'PRECONDITION_412_MISSING_HEAD',
                 canReleaseQuotaIfAlone: false,
               });
@@ -1735,12 +1752,13 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
               located.sha256 !== params.expectedSha256 ||
               located.byteSize !== params.expectedByteSize
             ) {
+              await params.heartbeat.stop();
               await this.recordAttemptOutcomeAndDormantFail({
                 operationId: params.operationId,
                 evidenceId: params.evidenceId,
                 attemptId: params.attemptId,
                 generation: params.generation,
-                attemptState: UploadAttemptState.Committed,
+                attemptState: UploadAttemptState.RejectedNoCommit,
                 failureCode: 'INTEGRITY_MISMATCH',
                 canReleaseQuotaIfAlone: false,
               });
@@ -1759,9 +1777,11 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
             await this.settleReconciledExistingAttempt(
               params.operationId,
               params.attemptId,
+              params.generation,
               'PRECONDITION_412_ALREADY_COMMITTED',
             );
           } else if (error instanceof StorageProviderRejectedError) {
+            await params.heartbeat.stop();
             await this.recordAttemptOutcomeAndDormantFail({
               operationId: params.operationId,
               evidenceId: params.evidenceId,
@@ -1783,6 +1803,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           } else {
             const code =
               error instanceof StorageUncertainWriteError ? 'UNCERTAIN_WRITE' : 'UNKNOWN_WRITE_ERROR';
+            await params.heartbeat.stop();
             await this.recordAttemptOutcomeAndDormantFail({
               operationId: params.operationId,
               evidenceId: params.evidenceId,
@@ -1975,17 +1996,18 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           SET
             "state" = ${params.attemptState}::"upload_attempt_state",
             "settled_at" = COALESCE("settled_at", CURRENT_TIMESTAMP),
-            "failure_code" = ${params.failureCode}
+            "failure_code" = COALESCE("failure_code", ${params.failureCode})
           WHERE "id" = ${params.attemptId}::uuid
+            AND "state" = 'InFlight'::"upload_attempt_state"
         `;
       } else {
         await tx.$executeRaw`
           UPDATE "evidence_upload_attempts"
           SET
             "state" = ${params.attemptState}::"upload_attempt_state",
-            "failure_code" = ${params.failureCode}
+            "failure_code" = COALESCE("failure_code", ${params.failureCode})
           WHERE "id" = ${params.attemptId}::uuid
-            AND "state" = 'InFlight'
+            AND "state" = 'InFlight'::"upload_attempt_state"
         `;
       }
 
@@ -2005,7 +2027,16 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
         SELECT COUNT(*)::int AS "cnt"
         FROM "evidence_upload_attempts"
         WHERE "operation_id" = ${params.operationId}::uuid
-          AND "state" IN ('Committed', 'Uncertain', 'InFlight')
+          AND (
+            "state" IN ('Committed', 'Uncertain', 'InFlight')
+            OR "failure_code" IN (
+              'PRECONDITION_412_ALREADY_COMMITTED',
+              'PRECONDITION_412_LOOKUP_FAILED',
+              'PRECONDITION_412_MISSING_HEAD',
+              'RECONCILED_EXISTING_OBJECT',
+              'INTEGRITY_MISMATCH'
+            )
+          )
       `;
       const releaseQuota =
         params.canReleaseQuotaIfAlone && (unresolvedRows[0]?.cnt ?? 0) === 0;
@@ -2127,7 +2158,16 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
         SELECT COUNT(*)::int AS "cnt"
         FROM "evidence_upload_attempts"
         WHERE "operation_id" = ${operationId}::uuid
-          AND "state" IN ('InFlight', 'Uncertain', 'Committed')
+          AND (
+            "state" IN ('InFlight', 'Uncertain', 'Committed')
+            OR "failure_code" IN (
+              'PRECONDITION_412_ALREADY_COMMITTED',
+              'PRECONDITION_412_LOOKUP_FAILED',
+              'PRECONDITION_412_MISSING_HEAD',
+              'RECONCILED_EXISTING_OBJECT',
+              'INTEGRITY_MISMATCH'
+            )
+          )
       `;
       const retainBytes =
         (unresolvedAttempts[0]?.cnt ?? 0) > 0 ? BigInt(opRow.validated_byte_size ?? 0) : 0n;
@@ -2590,20 +2630,29 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
   private async settleReconciledExistingAttempt(
     operationId: string,
     attemptId: string,
+    generation: number,
     failureCode: string,
   ): Promise<void> {
     // Reconciling an already-stored object (via pre-PUT locate or HTTP 412) proves this retry
-    // attempt did not commit the write. Mark this attempt RejectedNoCommit first, then settle the
-    // sole prior non-RejectedNoCommit attempt as Committed so later deletion can safely proceed
-    // without falsely promoting multiple competing attempts.
+    // attempt did not commit the write. Lock the operation row first (matching global lock order),
+    // mark this attempt RejectedNoCommit, then promote only an earlier generation (< generation)
+    // when it is the sole remaining non-RejectedNoCommit attempt across the entire operation.
     await this.prismaService.client.$transaction(async (tx) => {
+      await tx.$queryRaw`
+        SELECT "id"
+        FROM "evidence_upload_operations"
+        WHERE "id" = ${operationId}::uuid
+        FOR UPDATE
+      `;
+
       await tx.$executeRaw`
         UPDATE "evidence_upload_attempts"
         SET
           "state" = 'RejectedNoCommit'::"upload_attempt_state",
-          "settled_at" = CURRENT_TIMESTAMP,
+          "settled_at" = COALESCE("settled_at", CURRENT_TIMESTAMP),
           "failure_code" = COALESCE("failure_code", ${failureCode})
         WHERE "id" = ${attemptId}::uuid
+          AND "state" = 'InFlight'::"upload_attempt_state"
       `;
 
       await tx.$executeRaw`
@@ -2613,6 +2662,7 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           "settled_at" = COALESCE("settled_at", CURRENT_TIMESTAMP)
         WHERE "operation_id" = ${operationId}::uuid
           AND "id" <> ${attemptId}::uuid
+          AND "generation" < ${generation}
           AND "state" IN ('InFlight', 'Uncertain')
           AND (
             SELECT COUNT(*)::int
@@ -3511,13 +3561,23 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
       }
 
       // located === null (HEAD 404): neither timeout (settle_after), restart, --force-settle-orphaned,
-      // nor empty HEAD settles an InFlight or Uncertain attempt. Release reservation only when zero
-      // tracked attempts remain InFlight or Uncertain.
+      // nor empty HEAD settles an InFlight, Uncertain, Committed, 412, or integrity-mismatched attempt.
+      // Release reservation only when every tracked attempt definitively rejected without observing an
+      // existing object or conditional conflict.
       const unsettledAttempts = await this.prismaService.client.$queryRaw<Array<{ cnt: number }>>`
         SELECT COUNT(*)::int AS "cnt"
         FROM "evidence_upload_attempts"
         WHERE "operation_id" = ${op.id}::uuid
-          AND "state" IN ('InFlight', 'Uncertain')
+          AND (
+            "state" IN ('InFlight', 'Uncertain', 'Committed')
+            OR "failure_code" IN (
+              'PRECONDITION_412_ALREADY_COMMITTED',
+              'PRECONDITION_412_LOOKUP_FAILED',
+              'PRECONDITION_412_MISSING_HEAD',
+              'RECONCILED_EXISTING_OBJECT',
+              'INTEGRITY_MISMATCH'
+            )
+          )
       `;
 
       if ((unsettledAttempts[0]?.cnt ?? 0) > 0) {
@@ -3565,7 +3625,16 @@ export class EvidenceService implements OnModuleInit, OnModuleDestroy {
           SELECT COUNT(*)::int AS "cnt"
           FROM "evidence_upload_attempts"
           WHERE "operation_id" = ${op.id}::uuid
-            AND "state" IN ('InFlight', 'Uncertain')
+            AND (
+              "state" IN ('InFlight', 'Uncertain', 'Committed')
+              OR "failure_code" IN (
+                'PRECONDITION_412_ALREADY_COMMITTED',
+                'PRECONDITION_412_LOOKUP_FAILED',
+                'PRECONDITION_412_MISSING_HEAD',
+                'RECONCILED_EXISTING_OBJECT',
+                'INTEGRITY_MISMATCH'
+              )
+            )
         `;
         if ((recheckUnsettled[0]?.cnt ?? 0) > 0) {
           return false;
