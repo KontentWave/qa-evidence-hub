@@ -4,6 +4,21 @@ All notable changes to QA Evidence Hub are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-1.0 versions (`0.x.y`) reflect active Phase 1 development on synthetic data only; real client data remains unauthorized until `F03`–`F04` and the section 8 production audit verdict pass in `P1-13`.
 
+## [0.7.2] - 2026-12-26
+
+### Fixed (`P1-07` `AC08` Follow-Up — Post-HTTP-412 Evidence Deletion Recovery)
+
+- **Post-HTTP-`412` attempt classification & deletion settlement (`AC08` / `AC02`):**
+  - Updated `EvidenceService` (`apps/api/src/evidence/evidence.service.ts`) so a definitive HTTP `412 Precondition Failed` (`StoragePreconditionFailedError`) whose follow-up `storage.locate` throws (`PRECONDITION_412_LOOKUP_FAILED`), returns absent (`PRECONDITION_412_MISSING_HEAD`), or observes missing/mismatched metadata (`INTEGRITY_MISMATCH`) stops its lease heartbeat before DB writes and records **only that attempt** as `RejectedNoCommit` (guarded by `AND "state" = 'InFlight'`) instead of `Uncertain` or `Committed`. Existing committed objects, earlier unresolved `InFlight`/`Uncertain` attempts, newer generations, and `reserved_bytes` stay protected, and subsequent recovery to `Ready` followed by deletion settles cleanly to `Deleted` with metadata erased, finding/status/link preserved, and quota released exactly once.
+  - Updated `EvidenceService.settleReconciledExistingAttempt` (`P107-412-01`) to lock `evidence_upload_operations FOR UPDATE` first (matching the global lock hierarchy) and bound promotion to `"generation" < $generation`, preventing stale retries from promoting newer `InFlight` attempts or deadlocking under concurrent settlement.
+  - Updated all five quota-retention predicates (`markPreWriteRetryRejected`, `recordAttemptOutcomeAndDormantFail`, `discardUploadOperation`, and both `reconcileUnresolvedOperations` queries; `P107-412-02`) to retain `reserved_bytes` whenever any attempt carries `PRECONDITION_412_ALREADY_COMMITTED`, `PRECONDITION_412_LOOKUP_FAILED`, `PRECONDITION_412_MISSING_HEAD`, `RECONCILED_EXISTING_OBJECT`, or `INTEGRITY_MISMATCH` alongside `InFlight`/`Uncertain`/`Committed`.
+  - Preserved all pre-write lookup (`PRE_WRITE_LOOKUP_FAILED`), `evidence_staging_leases`, printable report, genuine `Uncertain`-write, and non-bypass historical-row safeguards (never auto-clearing or bulk-reclassifying pre-existing `Uncertain` rows).
+
+### Added
+
+- Real-PostgreSQL `19.0` deterministic barrier tests in `apps/api/test/evidence-deletion.spec.ts` and `apps/api/test/evidence-upload-recovery.spec.ts` (`69/69` integration tests) plus unit coverage in `apps/api/src/evidence/evidence.spec.ts` covering the 5-step overlapping-retry `412` post-lookup failure, healthy follow-up control, concurrent `Uncertain` preservation, `PRECONDITION_412_MISSING_HEAD` and metadata conflicts, `settleReconciledExistingAttempt` generation fencing, `PRECONDITION_412_ALREADY_COMMITTED` quota retention, and non-bypass of historically stranded rows.
+- Recorded immutable audit run [20261226T094530Z-186a90e](./audit/20261226T094530Z-186a90e/README.md) correcting the inaccurate `PRECONDITION_412_LOOKUP_FAILED` claim in [20261225T113048Z-70f65b7](./audit/20261225T113048Z-70f65b7/README.md) §3 (original preserved untouched), reconciling `.github/docs/{audit/README.md,project_sheet.md,plugin_integration_map.md,runbook.md,adr/004-private-r2-evidence-storage.md}`, and documenting safe per-operation operator handling of already-stranded `Uncertain` `412` rows.
+
 ## [0.7.1] - 2026-12-25
 
 ### Fixed (`P1-07` Corrective Follow-Up — Deletion Retries, Temporary Staging Files, and Printable Reports)
