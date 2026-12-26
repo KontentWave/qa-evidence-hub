@@ -17,6 +17,10 @@ import { validateApiEnv } from '../src/config/env.validation';
 import { EVIDENCE_STORAGE_PORT } from '../src/evidence/evidence-storage.port';
 import { EvidenceService } from '../src/evidence/evidence.service';
 import type { FakeEvidenceStorageAdapter } from '../src/evidence/fake-evidence-storage.adapter';
+import {
+  StoragePreconditionFailedError,
+  StorageUncertainWriteError,
+} from '../src/evidence/r2-evidence-storage.adapter';
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 const PROVISION_SCRIPT = path.join(REPO_ROOT, 'scripts', 'provision-owner.ts');
@@ -1679,6 +1683,742 @@ describe('evidence-deletion integration (P1-07 AC08/AC07)', () => {
       }
       await instanceB.close();
       await instanceA.close();
+    }
+  });
+
+  it('recovers and deletes cleanly after overlapping retries trigger HTTP 412 followed by a failed post-412 locate', async () => {
+    const { projectId, sessionId } = await createProjectAndSession(ownerA, 'Overlap412LookupFail');
+
+    // Keep an unrelated Ready screenshot so we prove quota is released exactly once (2x -> 1x).
+    const baselineShot = await mutate(ownerA, request(server()).post('/api/v1/evidence'))
+      .field('projectId', projectId)
+      .field('sessionId', sessionId)
+      .field('title', 'Unrelated baseline shot')
+      .attach('file', pngBytes, { filename: 'baseline.png', contentType: 'image/png' });
+    expect(baselineShot.status).toBe(201);
+    expect(await queryOwnerQuotaUsedBytes()).toBe(pngBytes.length);
+
+    // Step 1a: Begin with a definitively rejected upload (generation 1).
+    storage.injectFault({ failNextPutOnce: 1 });
+    const firstRes = await mutate(ownerA, request(server()).post('/api/v1/evidence'))
+      .field('projectId', projectId)
+      .field('sessionId', sessionId)
+      .field('title', 'Sensitive 412 lookup-fail screenshot')
+      .field('description', 'Confidential defect description for 412 test')
+      .field('sourceUrl', 'https://synthetic.invalid/p1-07/412-case?token=secret')
+      .field('urlMode', 'full_path')
+      .field('confirmedSanitizedUrl', 'https://synthetic.invalid/p1-07/412-case')
+      .field('pageTitle', 'Sensitive 412 Target Page')
+      .field('tags', 'p1-07,sensitive-412')
+      .attach('file', pngBytes, { filename: 'sensitive-412.png', contentType: 'image/png' });
+    expect(firstRes.status).toBe(503);
+    expect(firstRes.body.code).toBe('STORAGE_UNAVAILABLE');
+    const operationId = firstRes.body.operationId as string;
+    const evidenceId = firstRes.body.evidenceId as string;
+    const storageKey = `evidence/${operationId}`;
+    expect(await storage.locate(storageKey)).toBeNull();
+
+    // Deterministic barriers and call counters around the real FakeEvidenceStorageAdapter.
+    const origPutOnce = storage.putOnce.bind(storage);
+    const origLocate = storage.locate.bind(storage);
+    const origDelete = storage.delete.bind(storage);
+
+    let putCalls = 0;
+    let locateCalls = 0;
+    let deleteCalls = 0;
+    let failOnlyPost412Locate = false;
+    let post412LocateFaultInjected = false;
+    let observed412Count = 0;
+    const locateTrace: Array<{ call: number; result: 'null' | 'found' | 'injected-error' }> = [];
+
+    let markOlderPutPaused!: () => void;
+    const olderPutPaused = new Promise<void>((r) => {
+      markOlderPutPaused = r;
+    });
+    let releaseOlderPut!: () => void;
+    const olderPutGate = new Promise<void>((r) => {
+      releaseOlderPut = r;
+    });
+
+    let markNewerPutPaused!: () => void;
+    const newerPutPaused = new Promise<void>((r) => {
+      markNewerPutPaused = r;
+    });
+    let releaseNewerPut!: () => void;
+    const newerPutGate = new Promise<void>((r) => {
+      releaseNewerPut = r;
+    });
+
+    let targetPutOrdinal = 0;
+    storage.putOnce = async (key, stream, mimeType, expectedSha256, options) => {
+      if (key === storageKey) {
+        putCalls += 1;
+        targetPutOrdinal += 1;
+        const ordinal = targetPutOrdinal;
+        if (ordinal === 1) {
+          markOlderPutPaused();
+          await olderPutGate;
+          return origPutOnce(key, stream, mimeType, expectedSha256, options);
+        }
+        if (ordinal === 2) {
+          markNewerPutPaused();
+          await newerPutGate;
+          try {
+            return await origPutOnce(key, stream, mimeType, expectedSha256, options);
+          } catch (error: unknown) {
+            if (error instanceof StoragePreconditionFailedError) {
+              observed412Count += 1;
+              failOnlyPost412Locate = true;
+            }
+            throw error;
+          }
+        }
+      }
+      return origPutOnce(key, stream, mimeType, expectedSha256, options);
+    };
+
+    storage.locate = async (key, options) => {
+      if (key === storageKey) {
+        locateCalls += 1;
+        if (failOnlyPost412Locate) {
+          failOnlyPost412Locate = false;
+          post412LocateFaultInjected = true;
+          locateTrace.push({ call: locateCalls, result: 'injected-error' });
+          throw new StorageUncertainWriteError(
+            'Injected post-412 lookup failure (raw provider detail must stay sanitized)',
+          );
+        }
+        const located = await origLocate(key, options);
+        locateTrace.push({ call: locateCalls, result: located ? 'found' : 'null' });
+        return located;
+      }
+      return origLocate(key, options);
+    };
+
+    storage.delete = async (providerFileId: string) => {
+      if (providerFileId === storageKey) {
+        deleteCalls += 1;
+      }
+      return origDelete(providerFileId);
+    };
+
+    try {
+      // Step 1b: Retry gen 2 with identical bytes; pause during conditional PUT before object exists.
+      const olderRetryPromise = mutate(
+        ownerA,
+        request(server()).post(`/api/v1/evidence/operations/${operationId}/retry`),
+      )
+        .attach('file', pngBytes, { filename: 'sensitive-412.png', contentType: 'image/png' })
+        .then((res) => res);
+      await olderPutPaused;
+      expect(await origLocate(storageKey)).toBeNull();
+      expect(locateTrace).toEqual([{ call: 1, result: 'null' }]);
+
+      // Step 2: Expire gen 2's upload lease while PUT is outstanding; start newer retry (gen 3).
+      await pgClient.query(
+        `UPDATE "evidence_upload_operations"
+         SET "lease_expires_at" = CURRENT_TIMESTAMP - INTERVAL '5 seconds'
+         WHERE "id" = $1::uuid`,
+        [operationId],
+      );
+
+      const newerRetryPromise = mutate(
+        ownerA,
+        request(server()).post(`/api/v1/evidence/operations/${operationId}/retry`),
+      )
+        .attach('file', pngBytes, { filename: 'sensitive-412.png', contentType: 'image/png' })
+        .then((res) => res);
+      await newerPutPaused;
+
+      // Pre-write lookup for gen 3 returned absent; gen 3 is paused before precondition check.
+      expect(locateTrace).toEqual([
+        { call: 1, result: 'null' },
+        { call: 2, result: 'null' },
+      ]);
+      expect(await origLocate(storageKey)).toBeNull();
+
+      // Step 3a: Release older PUT (gen 2) -> stores object, records Committed, fenced on finalize.
+      releaseOlderPut();
+      const olderRetryRes = await olderRetryPromise;
+      expect(olderRetryRes.status).toBe(409);
+      expect(olderRetryRes.body.code).toBe('UPLOAD_FENCED');
+      expect(await origLocate(storageKey)).not.toBeNull();
+
+      const stateAfterOlderPut = await pgClient.query<{
+        status: string;
+        current_generation: number;
+        ev_state: string;
+      }>(
+        `SELECT o."status"::text AS "status", o."current_generation", e."state"::text AS "ev_state"
+         FROM "evidence_upload_operations" o
+         JOIN "evidence" e ON e."id" = o."evidence_id"
+         WHERE o."id" = $1::uuid`,
+        [operationId],
+      );
+      expect(stateAfterOlderPut.rows[0]).toEqual({
+        status: 'Pending',
+        current_generation: 3,
+        ev_state: 'Pending',
+      });
+
+      // Step 3b & 4: Resume newer PUT (gen 3) -> receives HTTP 412, then ONLY post-412 locate fails.
+      releaseNewerPut();
+      const newerRetryRes = await newerRetryPromise;
+      expect(observed412Count).toBe(1);
+      expect(post412LocateFaultInjected).toBe(true);
+      expect(newerRetryRes.status).toBe(503);
+      expect(newerRetryRes.body.code).toBe('STORAGE_UNAVAILABLE');
+      expect(newerRetryRes.body.operationId).toBe(operationId);
+      expect(newerRetryRes.body.evidenceId).toBe(evidenceId);
+      expect(newerRetryRes.body.state).toBe('Failed');
+      expect(JSON.stringify(newerRetryRes.body)).not.toContain('raw provider detail');
+      expect(locateTrace).toEqual([
+        { call: 1, result: 'null' },
+        { call: 2, result: 'null' },
+        { call: 3, result: 'injected-error' },
+      ]);
+      expect(putCalls).toBe(2);
+
+      const attemptsAfterStep4 = await pgClient.query<{
+        generation: number;
+        state: string;
+        failure_code: string | null;
+      }>(
+        `SELECT "generation", "state"::text AS "state", "failure_code"
+         FROM "evidence_upload_attempts"
+         WHERE "operation_id" = $1::uuid
+         ORDER BY "generation" ASC`,
+        [operationId],
+      );
+      const opAfterStep4 = await pgClient.query<{
+        status: string;
+        current_generation: number;
+        lease_expires_at: Date | null;
+        reserved_bytes: string;
+      }>(
+        `SELECT "status"::text AS "status", "current_generation", "lease_expires_at",
+                "reserved_bytes"::text AS "reserved_bytes"
+         FROM "evidence_upload_operations"
+         WHERE "id" = $1::uuid`,
+        [operationId],
+      );
+      const quotaAfterStep4 = await queryOwnerQuotaUsedBytes();
+
+      // Step 5: Restore healthy storage; retry with identical bytes -> original evidence reaches Ready.
+      const recoveryRetry = await mutate(
+        ownerA,
+        request(server()).post(`/api/v1/evidence/operations/${operationId}/retry`),
+      ).attach('file', pngBytes, { filename: 'sensitive-412.png', contentType: 'image/png' });
+      expect(recoveryRetry.status).toBe(200);
+      expect(recoveryRetry.body.id).toBe(evidenceId);
+      expect(recoveryRetry.body.state).toBe('Ready');
+
+      const attemptsAfterReady = await pgClient.query<{
+        generation: number;
+        state: string;
+        failure_code: string | null;
+      }>(
+        `SELECT "generation", "state"::text AS "state", "failure_code"
+         FROM "evidence_upload_attempts"
+         WHERE "operation_id" = $1::uuid
+         ORDER BY "generation" ASC`,
+        [operationId],
+      );
+
+      const findingId = await createFinding(
+        ownerA,
+        projectId,
+        sessionId,
+        'Finding linked to 412-recovered evidence',
+        [evidenceId],
+      );
+
+      const deleteRes = await mutate(
+        ownerA,
+        request(server()).post(`/api/v1/evidence/${evidenceId}/delete`),
+      ).send({
+        projectId,
+        expectedFindingCount: 1,
+        expectedObservationCount: 0,
+        expectedRetestCount: 0,
+      });
+
+      const repeatDeleteRes = await mutate(
+        ownerA,
+        request(server()).post(`/api/v1/evidence/${evidenceId}/delete`),
+      ).send({ projectId });
+
+      const dryRunCli = await runCli(RECONCILE_SCRIPT, ['--dry-run', '--json'], '', {
+        DATABASE_URL: databaseUrl,
+        EVIDENCE_STORAGE_PROVIDER: 'fake',
+        EVIDENCE_FAKE_STORAGE_DIR: fakeDir,
+        EVIDENCE_TEMP_DIR: tempDir,
+        APP_ORIGIN,
+      });
+      const reconcileCli = await runCli(RECONCILE_SCRIPT, ['--json'], '', {
+        DATABASE_URL: databaseUrl,
+        EVIDENCE_STORAGE_PROVIDER: 'fake',
+        EVIDENCE_FAKE_STORAGE_DIR: fakeDir,
+        EVIDENCE_TEMP_DIR: tempDir,
+        APP_ORIGIN,
+      });
+
+      const opAfterDelete = await pgClient.query<{
+        status: string;
+        current_generation: number;
+        reserved_bytes: string;
+      }>(
+        `SELECT "status"::text AS "status", "current_generation", "reserved_bytes"::text AS "reserved_bytes"
+         FROM "evidence_upload_operations"
+         WHERE "id" = $1::uuid`,
+        [operationId],
+      );
+      const objectAfterDelete = await origLocate(storageKey);
+      const quotaAfterDelete = await queryOwnerQuotaUsedBytes();
+
+      // Post-fix expectations:
+      expect(attemptsAfterStep4.rows).toEqual([
+        { generation: 1, state: 'RejectedNoCommit', failure_code: 'PROVIDER_REJECTED' },
+        { generation: 2, state: 'Committed', failure_code: null },
+        { generation: 3, state: 'RejectedNoCommit', failure_code: 'PRECONDITION_412_LOOKUP_FAILED' },
+      ]);
+      expect(opAfterStep4.rows[0]!.status).toBe('Failed');
+      expect(opAfterStep4.rows[0]!.current_generation).toBe(3);
+      expect(opAfterStep4.rows[0]!.lease_expires_at).toBeNull();
+      expect(Number(opAfterStep4.rows[0]!.reserved_bytes)).toBe(pngBytes.length);
+      expect(quotaAfterStep4).toBe(pngBytes.length * 2);
+
+      expect(attemptsAfterReady.rows).toEqual([
+        { generation: 1, state: 'RejectedNoCommit', failure_code: 'PROVIDER_REJECTED' },
+        { generation: 2, state: 'Committed', failure_code: null },
+        { generation: 3, state: 'RejectedNoCommit', failure_code: 'PRECONDITION_412_LOOKUP_FAILED' },
+        { generation: 4, state: 'RejectedNoCommit', failure_code: 'RECONCILED_EXISTING_OBJECT' },
+      ]);
+
+      expect(deleteRes.status).toBe(200);
+      expect(deleteRes.body.state).toBe('Deleted');
+      expect(deleteRes.body.quotaReleased).toBe(true);
+      expect(deleteRes.body.deletedAt).toBeTruthy();
+      expect(deleteCalls).toBe(1);
+      expect(objectAfterDelete).toBeNull();
+      expect(quotaAfterDelete).toBe(pngBytes.length);
+      expect(opAfterDelete.rows[0]).toEqual({
+        status: 'Deleted',
+        current_generation: 5,
+        reserved_bytes: '0',
+      });
+
+      expect(repeatDeleteRes.status).toBe(200);
+      expect(repeatDeleteRes.body.state).toBe('Deleted');
+      expect(repeatDeleteRes.body.deletedAt).toBe(deleteRes.body.deletedAt);
+
+      expect(dryRunCli.code).toBe(0);
+      expect(reconcileCli.code).toBe(0);
+      const drySummary = JSON.parse(dryRunCli.stdout) as { deferredUncertain: string[] };
+      const reconcileSummary = JSON.parse(reconcileCli.stdout) as { deferredUncertain: string[] };
+      expect(drySummary.deferredUncertain).toEqual([]);
+      expect(reconcileSummary.deferredUncertain).toEqual([]);
+
+      // Verify single tombstone with sensitive metadata erased and finding/status/link preserved.
+      const tombstone = await pgClient.query<{
+        count: number;
+        state: string;
+        title: string | null;
+        description: string | null;
+        sanitized_url: string | null;
+        page_title: string | null;
+        tags: string[];
+        storage_key: string | null;
+        provider_file_id: string | null;
+        original_filename: string | null;
+        mime_type: string | null;
+        byte_size: number | null;
+        sha256: string | null;
+        session_id: string | null;
+      }>(
+        `SELECT
+           COUNT(*)::int AS "count",
+           MAX("state"::text) AS "state",
+           MAX("title") AS "title",
+           MAX("description") AS "description",
+           MAX("sanitized_url") AS "sanitized_url",
+           MAX("page_title") AS "page_title",
+           COALESCE(ARRAY_AGG("tags") FILTER (WHERE CARDINALITY("tags") > 0), ARRAY[]::text[]) AS "tags",
+           MAX("storage_key") AS "storage_key",
+           MAX("provider_file_id") AS "provider_file_id",
+           MAX("original_filename") AS "original_filename",
+           MAX("mime_type") AS "mime_type",
+           MAX("byte_size") AS "byte_size",
+           MAX("sha256") AS "sha256",
+           MAX("session_id"::text) AS "session_id"
+         FROM "evidence"
+         WHERE "id" = $1::uuid`,
+        [evidenceId],
+      );
+      expect(tombstone.rows[0]).toEqual({
+        count: 1,
+        state: 'Deleted',
+        title: null,
+        description: null,
+        sanitized_url: null,
+        page_title: null,
+        tags: [],
+        storage_key: null,
+        provider_file_id: null,
+        original_filename: null,
+        mime_type: null,
+        byte_size: null,
+        sha256: null,
+        session_id: null,
+      });
+
+      const findingAfter = await read(ownerA, `/api/v1/projects/${projectId}/findings/${findingId}`);
+      expect(findingAfter.status).toBe(200);
+      expect(findingAfter.body.status).toBe('Open');
+      expect(findingAfter.body.evidenceLinks).toHaveLength(1);
+      expect(findingAfter.body.evidenceLinks[0].evidence.id).toBe(evidenceId);
+      expect(findingAfter.body.evidenceLinks[0].evidence.state).toBe('Deleted');
+      expect(JSON.stringify(findingAfter.body)).not.toContain('Sensitive 412');
+      expect(JSON.stringify(findingAfter.body)).not.toContain('Confidential defect');
+      expect(JSON.stringify(findingAfter.body)).not.toContain('sensitive-412');
+
+      // Fresh service instance remains Deleted and idempotent with quota released exactly once.
+      const freshApp = await bootApp();
+      try {
+        const freshSession = await signIn(OWNER_A_LOGIN, freshApp);
+        const freshRepeatDelete = await request(freshApp.getHttpServer())
+          .post(`/api/v1/evidence/${evidenceId}/delete`)
+          .set('Origin', APP_ORIGIN)
+          .set('Cookie', cookieHeader(freshSession.jar))
+          .set('X-CSRF-Token', freshSession.csrfToken)
+          .send({ projectId });
+        expect(freshRepeatDelete.status).toBe(200);
+        expect(freshRepeatDelete.body.state).toBe('Deleted');
+        expect(freshRepeatDelete.body.deletedAt).toBe(deleteRes.body.deletedAt);
+      } finally {
+        await freshApp.close();
+      }
+      expect(await queryOwnerQuotaUsedBytes()).toBe(pngBytes.length);
+    } finally {
+      storage.putOnce = origPutOnce;
+      storage.locate = origLocate;
+      storage.delete = origDelete;
+    }
+  });
+
+  it('control: deletes cleanly when overlapping retries trigger HTTP 412 and the follow-up locate succeeds', async () => {
+    const { projectId, sessionId } = await createProjectAndSession(ownerA, 'Overlap412Control');
+
+    storage.injectFault({ failNextPutOnce: 1 });
+    const firstRes = await mutate(ownerA, request(server()).post('/api/v1/evidence'))
+      .field('projectId', projectId)
+      .field('sessionId', sessionId)
+      .field('title', 'Control 412 healthy lookup shot')
+      .attach('file', pngBytes, { filename: 'control-412.png', contentType: 'image/png' });
+    expect(firstRes.status).toBe(503);
+    const operationId = firstRes.body.operationId as string;
+    const evidenceId = firstRes.body.evidenceId as string;
+    const storageKey = `evidence/${operationId}`;
+
+    const origPutOnce = storage.putOnce.bind(storage);
+    const origLocate = storage.locate.bind(storage);
+    let markOlderPutPaused!: () => void;
+    const olderPutPaused = new Promise<void>((r) => {
+      markOlderPutPaused = r;
+    });
+    let releaseOlderPut!: () => void;
+    const olderPutGate = new Promise<void>((r) => {
+      releaseOlderPut = r;
+    });
+    let markNewerPutPaused!: () => void;
+    const newerPutPaused = new Promise<void>((r) => {
+      markNewerPutPaused = r;
+    });
+    let releaseNewerPut!: () => void;
+    const newerPutGate = new Promise<void>((r) => {
+      releaseNewerPut = r;
+    });
+
+    let targetPutOrdinal = 0;
+    let observed412Count = 0;
+    let locateCalls = 0;
+    storage.putOnce = async (key, stream, mimeType, expectedSha256, options) => {
+      if (key === storageKey) {
+        targetPutOrdinal += 1;
+        const ordinal = targetPutOrdinal;
+        if (ordinal === 1) {
+          markOlderPutPaused();
+          await olderPutGate;
+          return origPutOnce(key, stream, mimeType, expectedSha256, options);
+        }
+        if (ordinal === 2) {
+          markNewerPutPaused();
+          await newerPutGate;
+          try {
+            return await origPutOnce(key, stream, mimeType, expectedSha256, options);
+          } catch (error: unknown) {
+            if (error instanceof StoragePreconditionFailedError) {
+              observed412Count += 1;
+            }
+            throw error;
+          }
+        }
+      }
+      return origPutOnce(key, stream, mimeType, expectedSha256, options);
+    };
+    storage.locate = async (key, options) => {
+      if (key === storageKey) {
+        locateCalls += 1;
+      }
+      return origLocate(key, options);
+    };
+
+    try {
+      const olderRetryPromise = mutate(
+        ownerA,
+        request(server()).post(`/api/v1/evidence/operations/${operationId}/retry`),
+      )
+        .attach('file', pngBytes, { filename: 'control-412.png', contentType: 'image/png' })
+        .then((res) => res);
+      await olderPutPaused;
+
+      await pgClient.query(
+        `UPDATE "evidence_upload_operations"
+         SET "lease_expires_at" = CURRENT_TIMESTAMP - INTERVAL '5 seconds'
+         WHERE "id" = $1::uuid`,
+        [operationId],
+      );
+
+      const newerRetryPromise = mutate(
+        ownerA,
+        request(server()).post(`/api/v1/evidence/operations/${operationId}/retry`),
+      )
+        .attach('file', pngBytes, { filename: 'control-412.png', contentType: 'image/png' })
+        .then((res) => res);
+      await newerPutPaused;
+
+      releaseOlderPut();
+      const olderRetryRes = await olderRetryPromise;
+      expect(olderRetryRes.status).toBe(409);
+      expect(olderRetryRes.body.code).toBe('UPLOAD_FENCED');
+
+      releaseNewerPut();
+      const newerRetryRes = await newerRetryPromise;
+      expect(newerRetryRes.status).toBe(200);
+      expect(observed412Count).toBe(1);
+      expect(locateCalls).toBe(3);
+      expect(newerRetryRes.body.id).toBe(evidenceId);
+      expect(newerRetryRes.body.state).toBe('Ready');
+
+      const attempts = await pgClient.query<{
+        generation: number;
+        state: string;
+        failure_code: string | null;
+      }>(
+        `SELECT "generation", "state"::text AS "state", "failure_code"
+         FROM "evidence_upload_attempts"
+         WHERE "operation_id" = $1::uuid
+         ORDER BY "generation" ASC`,
+        [operationId],
+      );
+      expect(attempts.rows).toEqual([
+        { generation: 1, state: 'RejectedNoCommit', failure_code: 'PROVIDER_REJECTED' },
+        { generation: 2, state: 'Committed', failure_code: null },
+        {
+          generation: 3,
+          state: 'RejectedNoCommit',
+          failure_code: 'PRECONDITION_412_ALREADY_COMMITTED',
+        },
+      ]);
+
+      const findingId = await createFinding(ownerA, projectId, sessionId, 'Control 412 Finding', [
+        evidenceId,
+      ]);
+      const deleteRes = await mutate(
+        ownerA,
+        request(server()).post(`/api/v1/evidence/${evidenceId}/delete`),
+      ).send({
+        projectId,
+        expectedFindingCount: 1,
+        expectedObservationCount: 0,
+        expectedRetestCount: 0,
+      });
+      expect(deleteRes.status).toBe(200);
+      expect(deleteRes.body.state).toBe('Deleted');
+      expect(deleteRes.body.quotaReleased).toBe(true);
+      expect(await origLocate(storageKey)).toBeNull();
+      expect(await queryOwnerQuotaUsedBytes()).toBe(0);
+
+      const findingAfter = await read(ownerA, `/api/v1/projects/${projectId}/findings/${findingId}`);
+      expect(findingAfter.status).toBe(200);
+      expect(findingAfter.body.evidenceLinks[0].evidence.state).toBe('Deleted');
+    } finally {
+      storage.putOnce = origPutOnce;
+      storage.locate = origLocate;
+    }
+  });
+
+  it('preserves a genuinely Uncertain earlier attempt when a later retry gets HTTP 412 + post-412 lookup failure, then settles and deletes cleanly once reconciled', async () => {
+    const { projectId, sessionId } = await createProjectAndSession(ownerA, 'UncertainThen412Fail');
+
+    const origPutOnce = storage.putOnce.bind(storage);
+    const origLocate = storage.locate.bind(storage);
+    let markA1Paused!: () => void;
+    const a1Paused = new Promise<void>((r) => {
+      markA1Paused = r;
+    });
+    let releaseA1!: () => void;
+    const a1Gate = new Promise<void>((r) => {
+      releaseA1 = r;
+    });
+    let markA2Paused!: () => void;
+    const a2Paused = new Promise<void>((r) => {
+      markA2Paused = r;
+    });
+    let releaseA2!: () => void;
+    const a2Gate = new Promise<void>((r) => {
+      releaseA2 = r;
+    });
+
+    let activeOpKey: string | null = null;
+    let ordinal = 0;
+    let failPost412 = false;
+    let saw412 = false;
+
+    storage.putOnce = async (key, stream, mimeType, expectedSha256, opts) => {
+      if (activeOpKey === null) {
+        activeOpKey = key;
+      }
+      if (key === activeOpKey) {
+        ordinal += 1;
+        const n = ordinal;
+        if (n === 1) {
+          markA1Paused();
+          await a1Gate;
+          // Commit object bytes to fake storage, then raise genuine StorageUncertainWriteError!
+          const stored = await origPutOnce(key, stream, mimeType, expectedSha256, opts);
+          expect(stored.providerFileId).toBe(key);
+          throw new StorageUncertainWriteError('gateway timeout after provider commit');
+        }
+        if (n === 2) {
+          markA2Paused();
+          await a2Gate;
+          try {
+            return await origPutOnce(key, stream, mimeType, expectedSha256, opts);
+          } catch (err: unknown) {
+            if (err instanceof StoragePreconditionFailedError) {
+              saw412 = true;
+              failPost412 = true;
+            }
+            throw err;
+          }
+        }
+      }
+      return origPutOnce(key, stream, mimeType, expectedSha256, opts);
+    };
+
+    storage.locate = async (key, opts) => {
+      if (key === activeOpKey && failPost412) {
+        failPost412 = false;
+        throw new StorageUncertainWriteError('post-412 locate failure');
+      }
+      return origLocate(key, opts);
+    };
+
+    try {
+      const a1Promise = mutate(ownerA, request(server()).post('/api/v1/evidence'))
+        .field('projectId', projectId)
+        .field('sessionId', sessionId)
+        .field('title', 'Concurrent Uncertain + 412 shot')
+        .attach('file', pngBytes, { filename: 'conc-unc-412.png', contentType: 'image/png' })
+        .then((res) => res);
+      await a1Paused;
+      expect(activeOpKey).toBeTruthy();
+      const opId = activeOpKey!.replace(/^evidence\//, '');
+
+      await pgClient.query(
+        `UPDATE "evidence_upload_operations"
+         SET "lease_expires_at" = CURRENT_TIMESTAMP - INTERVAL '5 seconds'
+         WHERE "id" = $1::uuid`,
+        [opId],
+      );
+
+      const a2Promise = mutate(
+        ownerA,
+        request(server()).post(`/api/v1/evidence/operations/${opId}/retry`),
+      )
+        .attach('file', pngBytes, { filename: 'conc-unc-412.png', contentType: 'image/png' })
+        .then((res) => res);
+      await a2Paused;
+
+      // Release Attempt 1 -> writes object, records Uncertain (UNCERTAIN_WRITE), fenced on operation!
+      releaseA1();
+      const a1Res = await a1Promise;
+      expect(a1Res.status).toBe(503);
+      const evidenceId = a1Res.body.evidenceId as string;
+
+      // Release Attempt 2 -> gets HTTP 412, post-412 locate fails -> Attempt 2 RejectedNoCommit, Attempt 1 stays Uncertain!
+      releaseA2();
+      const a2Res = await a2Promise;
+      expect(saw412).toBe(true);
+      expect(a2Res.status).toBe(503);
+
+      const attemptsMid = await pgClient.query<{
+        generation: number;
+        state: string;
+        failure_code: string | null;
+      }>(
+        `SELECT "generation", "state"::text AS "state", "failure_code"
+         FROM "evidence_upload_attempts"
+         WHERE "operation_id" = $1::uuid
+         ORDER BY "generation" ASC`,
+        [opId],
+      );
+      expect(attemptsMid.rows).toEqual([
+        { generation: 1, state: 'Uncertain', failure_code: 'UNCERTAIN_WRITE' },
+        { generation: 2, state: 'RejectedNoCommit', failure_code: 'PRECONDITION_412_LOOKUP_FAILED' },
+      ]);
+
+      // Healthy retry reconciles existing object: promotes sole remaining Attempt 1 -> Committed, Ready!
+      const a3Res = await mutate(
+        ownerA,
+        request(server()).post(`/api/v1/evidence/operations/${opId}/retry`),
+      ).attach('file', pngBytes, { filename: 'conc-unc-412.png', contentType: 'image/png' });
+      expect(a3Res.status).toBe(200);
+      expect(a3Res.body.id).toBe(evidenceId);
+      expect(a3Res.body.state).toBe('Ready');
+
+      const attemptsReady = await pgClient.query<{ generation: number; state: string }>(
+        `SELECT "generation", "state"::text AS "state"
+         FROM "evidence_upload_attempts"
+         WHERE "operation_id" = $1::uuid
+         ORDER BY "generation" ASC`,
+        [opId],
+      );
+      expect(attemptsReady.rows).toEqual([
+        { generation: 1, state: 'Committed' },
+        { generation: 2, state: 'RejectedNoCommit' },
+        { generation: 3, state: 'RejectedNoCommit' },
+      ]);
+
+      const delRes = await mutate(
+        ownerA,
+        request(server()).post(`/api/v1/evidence/${evidenceId}/delete`),
+      ).send({
+        projectId,
+        expectedFindingCount: 0,
+        expectedObservationCount: 0,
+        expectedRetestCount: 0,
+      });
+      expect(delRes.status).toBe(200);
+      expect(delRes.body.state).toBe('Deleted');
+      expect(delRes.body.quotaReleased).toBe(true);
+      expect(await origLocate(activeOpKey!)).toBeNull();
+    } finally {
+      releaseA1();
+      releaseA2();
+      storage.putOnce = origPutOnce;
+      storage.locate = origLocate;
     }
   });
 });

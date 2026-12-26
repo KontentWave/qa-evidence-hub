@@ -1807,4 +1807,964 @@ describe('evidence-upload-recovery integration (P1-05 AC02 & AC07)', () => {
       storage.locate = origLocate;
     }
   });
+
+  it('handles PRECONDITION_412_MISSING_HEAD safely without establishing Ready or releasing quota on absent or conflicting metadata, then recovers and deletes once healthy metadata matches', async () => {
+    const { jar, csrfToken, ownerId, projectId } = await setupAuthenticatedProject();
+    const storage = app.get<FakeEvidenceStorageAdapter>(EVIDENCE_STORAGE_PORT);
+    const validSha = crypto.createHash('sha256').update(validPng).digest('hex');
+
+    storage.injectFault({ failNextPutOnce: 1 });
+    const firstRes = await request(app.getHttpServer())
+      .post('/api/v1/evidence')
+      .set('Origin', APP_ORIGIN)
+      .set('Cookie', cookieHeader(jar))
+      .set('X-CSRF-Token', csrfToken)
+      .field('projectId', projectId)
+      .field('title', '412 Missing Head Recovery')
+      .attach('file', validPng, { filename: 'missing-head.png', contentType: 'image/png' });
+    expect(firstRes.status).toBe(503);
+    const opId = firstRes.body.operationId as string;
+    const evidenceId = firstRes.body.evidenceId as string;
+    const storageKey = `evidence/${opId}`;
+
+    const origPutOnce = storage.putOnce.bind(storage);
+    const origLocate = storage.locate.bind(storage);
+
+    let markGen2Paused!: () => void;
+    const gen2Paused = new Promise<void>((r) => {
+      markGen2Paused = r;
+    });
+    let releaseGen2!: () => void;
+    const gen2Gate = new Promise<void>((r) => {
+      releaseGen2 = r;
+    });
+    let markGen3Paused!: () => void;
+    const gen3Paused = new Promise<void>((r) => {
+      markGen3Paused = r;
+    });
+    let releaseGen3!: () => void;
+    const gen3Gate = new Promise<void>((r) => {
+      releaseGen3 = r;
+    });
+
+    let putOrdinal = 0;
+    let forceMissingHead = false;
+    let observed412 = false;
+
+    storage.putOnce = async (key, stream, mimeType, expectedSha256, opts) => {
+      if (key === storageKey) {
+        putOrdinal += 1;
+        const n = putOrdinal;
+        if (n === 1) {
+          markGen2Paused();
+          await gen2Gate;
+          return origPutOnce(key, stream, mimeType, expectedSha256, opts);
+        }
+        if (n === 2) {
+          markGen3Paused();
+          await gen3Gate;
+          try {
+            return await origPutOnce(key, stream, mimeType, expectedSha256, opts);
+          } catch (err: unknown) {
+            if (err instanceof StoragePreconditionFailedError) {
+              observed412 = true;
+              forceMissingHead = true;
+            }
+            throw err;
+          }
+        }
+      }
+      return origPutOnce(key, stream, mimeType, expectedSha256, opts);
+    };
+
+    storage.locate = async (key, opts) => {
+      if (key === storageKey && forceMissingHead) {
+        return null;
+      }
+      return origLocate(key, opts);
+    };
+
+    try {
+      const gen2Promise = request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${opId}/retry`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .attach('file', validPng, { filename: 'missing-head.png', contentType: 'image/png' })
+        .then((res) => res);
+      await gen2Paused;
+
+      await pgClient.query(
+        `UPDATE "evidence_upload_operations"
+         SET "lease_expires_at" = CURRENT_TIMESTAMP - interval '5 seconds'
+         WHERE "id" = $1::uuid;`,
+        [opId],
+      );
+
+      const gen3Promise = request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${opId}/retry`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .attach('file', validPng, { filename: 'missing-head.png', contentType: 'image/png' })
+        .then((res) => res);
+      await gen3Paused;
+
+      releaseGen2();
+      const gen2Res = await gen2Promise;
+      expect(gen2Res.status).toBe(409);
+      expect(gen2Res.body.code).toBe('UPLOAD_FENCED');
+
+      releaseGen3();
+      const gen3Res = await gen3Promise;
+      expect(observed412).toBe(true);
+      expect(gen3Res.status).toBe(503);
+      expect(gen3Res.body.code).toBe('STORAGE_UNAVAILABLE');
+      expect(gen3Res.body.state).toBe('Failed');
+
+      const attemptsAfterMissingHead = await pgClient.query<{
+        generation: number;
+        state: string;
+        failure_code: string | null;
+      }>(
+        `SELECT "generation", "state"::text AS "state", "failure_code"
+         FROM "evidence_upload_attempts"
+         WHERE "operation_id" = $1::uuid
+         ORDER BY "generation" ASC;`,
+        [opId],
+      );
+      expect(attemptsAfterMissingHead.rows).toEqual([
+        { generation: 1, state: 'RejectedNoCommit', failure_code: 'PROVIDER_REJECTED' },
+        { generation: 2, state: 'Committed', failure_code: null },
+        { generation: 3, state: 'RejectedNoCommit', failure_code: 'PRECONDITION_412_MISSING_HEAD' },
+      ]);
+
+      // Quota stays reserved and evidence is NOT Ready.
+      const opAfterMissingHead = await pgClient.query<{
+        status: string;
+        reserved_bytes: string;
+        lease_expires_at: Date | null;
+      }>(
+        `SELECT "status"::text AS "status", "reserved_bytes"::text AS "reserved_bytes", "lease_expires_at"
+         FROM "evidence_upload_operations"
+         WHERE "id" = $1::uuid;`,
+        [opId],
+      );
+      expect(opAfterMissingHead.rows[0]!.status).toBe('Failed');
+      expect(Number(opAfterMissingHead.rows[0]!.reserved_bytes)).toBe(validPng.length);
+      expect(opAfterMissingHead.rows[0]!.lease_expires_at).toBeNull();
+
+      // Absent HEAD during reconcile (even via direct service call where locate returns null)
+      // must NOT release quota or finalize Ready.
+      const service = app.get(EvidenceService);
+      const actor = {
+        ownerId,
+        sessionId: 'missing-head-reconcile-check',
+        loginIdentifier: OWNER_LOGIN,
+        timezone: 'Europe/Bratislava',
+      };
+      const dryAbsent = await service.reconcileUnresolvedOperations(actor, {
+        operationId: opId,
+        dryRun: true,
+      });
+      expect(dryAbsent.deferredUncertain).toContain(opId);
+      expect(dryAbsent.releasedDormantFailed).toEqual([]);
+      expect(dryAbsent.finalizedReady).toEqual([]);
+
+      const liveAbsent = await service.reconcileUnresolvedOperations(actor, {
+        operationId: opId,
+      });
+      expect(liveAbsent.deferredUncertain).toContain(opId);
+      expect(liveAbsent.releasedDormantFailed).toEqual([]);
+      expect(liveAbsent.finalizedReady).toEqual([]);
+
+      // Conflicting or missing stored checksum/size must NOT establish Ready or release quota.
+      forceMissingHead = false;
+      await storage.writeRawObjectForTest(storageKey, validPng, {
+        sha256: null,
+        byteSize: validPng.length,
+      });
+
+      const conflictRetry = await request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${opId}/retry`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .attach('file', validPng, { filename: 'missing-head.png', contentType: 'image/png' });
+      expect(conflictRetry.status).toBe(409);
+      expect(conflictRetry.body.code).toBe('STORAGE_INTEGRITY_CONFLICT');
+      expect(conflictRetry.body.state).toBe('Failed');
+
+      const conflictReconcile = await service.reconcileUnresolvedOperations(actor, {
+        operationId: opId,
+      });
+      expect(conflictReconcile.integrityConflicts).toContain(opId);
+      expect(conflictReconcile.finalizedReady).toEqual([]);
+
+      const opAfterConflict = await pgClient.query<{ reserved_bytes: string }>(
+        `SELECT "reserved_bytes"::text AS "reserved_bytes" FROM "evidence_upload_operations" WHERE "id" = $1::uuid;`,
+        [opId],
+      );
+      expect(Number(opAfterConflict.rows[0]!.reserved_bytes)).toBe(validPng.length);
+
+      // Wrong byte size with valid sha256 also rejected.
+      await storage.writeRawObjectForTest(storageKey, validPng, {
+        sha256: validSha,
+        byteSize: validPng.length + 1,
+      });
+      const sizeMismatchRetry = await request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${opId}/retry`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .attach('file', validPng, { filename: 'missing-head.png', contentType: 'image/png' });
+      expect(sizeMismatchRetry.status).toBe(409);
+      expect(sizeMismatchRetry.body.code).toBe('STORAGE_INTEGRITY_CONFLICT');
+
+      // Restore exact matching sha256 and byteSize -> retry recovers to Ready and deletes cleanly!
+      await storage.writeRawObjectForTest(storageKey, validPng, {
+        sha256: validSha,
+        byteSize: validPng.length,
+      });
+      const readyRetry = await request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${opId}/retry`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .attach('file', validPng, { filename: 'missing-head.png', contentType: 'image/png' });
+      expect(readyRetry.status).toBe(200);
+      expect(readyRetry.body.id).toBe(evidenceId);
+      expect(readyRetry.body.state).toBe('Ready');
+
+      const delRes = await request(app.getHttpServer())
+        .post(`/api/v1/evidence/${evidenceId}/delete`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .send({
+          projectId,
+          expectedFindingCount: 0,
+          expectedObservationCount: 0,
+          expectedRetestCount: 0,
+        });
+      expect(delRes.status).toBe(200);
+      expect(delRes.body.state).toBe('Deleted');
+      expect(delRes.body.quotaReleased).toBe(true);
+      expect(await origLocate(storageKey)).toBeNull();
+    } finally {
+      storage.putOnce = origPutOnce;
+      storage.locate = origLocate;
+    }
+  });
+
+  it('retains quota on sole-attempt PRECONDITION_412_MISSING_HEAD across empty-HEAD reconcile and protects newer generations when a stale attempt hits 412 lookup failure', async () => {
+    const { jar, csrfToken, projectId } = await setupAuthenticatedProject();
+    const storage = app.get<FakeEvidenceStorageAdapter>(EVIDENCE_STORAGE_PORT);
+
+    // Part A: Sole-attempt 412 + missing HEAD must retain quota across reconcile AND later lookup failure.
+    storage.injectFault({
+      onPutOnce: async () => {
+        throw new StoragePreconditionFailedError();
+      },
+    });
+    const soleRes = await request(app.getHttpServer())
+      .post('/api/v1/evidence')
+      .set('Origin', APP_ORIGIN)
+      .set('Cookie', cookieHeader(jar))
+      .set('X-CSRF-Token', csrfToken)
+      .field('projectId', projectId)
+      .field('title', 'Sole 412 Missing Head')
+      .attach('file', validPng, { filename: 'sole-412.png', contentType: 'image/png' });
+    expect(soleRes.status).toBe(503);
+    const soleOpId = soleRes.body.operationId as string;
+
+    const soleReconcile = await runCli(RECONCILE_SCRIPT, ['--operation-id', soleOpId, '--json'], '', {
+      DATABASE_URL: databaseUrl,
+      EVIDENCE_STORAGE_PROVIDER: 'fake',
+      EVIDENCE_FAKE_STORAGE_DIR: fakeStorageDir,
+      EVIDENCE_TEMP_DIR: tempUploadDir,
+      APP_ORIGIN,
+    });
+    expect(soleReconcile.code).toBe(0);
+    const soleSummary = JSON.parse(soleReconcile.stdout) as {
+      deferredUncertain: string[];
+      releasedDormantFailed: string[];
+    };
+    expect(soleSummary.deferredUncertain).toContain(soleOpId);
+    expect(soleSummary.releasedDormantFailed).toEqual([]);
+
+    // Even if a subsequent retry fails pre-write lookup, quota MUST stay reserved!
+    storage.injectFault({ failNextLocate: 1 });
+    const preWriteFailRetry = await request(app.getHttpServer())
+      .post(`/api/v1/evidence/operations/${soleOpId}/retry`)
+      .set('Origin', APP_ORIGIN)
+      .set('Cookie', cookieHeader(jar))
+      .set('X-CSRF-Token', csrfToken)
+      .attach('file', validPng, { filename: 'sole-412.png', contentType: 'image/png' });
+    expect(preWriteFailRetry.status).toBe(503);
+    const soleOpAfter = await pgClient.query<{ reserved_bytes: string }>(
+      `SELECT "reserved_bytes"::text AS "reserved_bytes" FROM "evidence_upload_operations" WHERE "id" = $1::uuid;`,
+      [soleOpId],
+    );
+    expect(Number(soleOpAfter.rows[0]!.reserved_bytes)).toBe(validPng.length);
+
+    // Explicit discard confirms deletion and releases quota once.
+    const soleDiscard = await request(app.getHttpServer())
+      .post(`/api/v1/evidence/operations/${soleOpId}/discard`)
+      .set('Origin', APP_ORIGIN)
+      .set('Cookie', cookieHeader(jar))
+      .set('X-CSRF-Token', csrfToken)
+      .send({});
+    expect(soleDiscard.status).toBe(200);
+    expect(soleDiscard.body.state).toBe('Deleted');
+    expect(soleDiscard.body.quotaReleased).toBe(true);
+
+    // Part B: Stale attempt hits 412 + post-412 lookup failure AFTER generation 4 already took over ->
+    // MUST NOT clear generation 4's live lease or overwrite settled rows!
+    storage.injectFault({ failNextPutOnce: 1 });
+    const seedRes = await request(app.getHttpServer())
+      .post('/api/v1/evidence')
+      .set('Origin', APP_ORIGIN)
+      .set('Cookie', cookieHeader(jar))
+      .set('X-CSRF-Token', csrfToken)
+      .field('projectId', projectId)
+      .field('title', 'Newer Gen Protected 412')
+      .attach('file', validPng, { filename: 'newer-gen.png', contentType: 'image/png' });
+    expect(seedRes.status).toBe(503);
+    const opId = seedRes.body.operationId as string;
+    const evidenceId = seedRes.body.evidenceId as string;
+    const storageKey = `evidence/${opId}`;
+
+    const origPutOnce = storage.putOnce.bind(storage);
+    const origLocate = storage.locate.bind(storage);
+
+    let markGen2Paused!: () => void;
+    const gen2Paused = new Promise<void>((r) => {
+      markGen2Paused = r;
+    });
+    let releaseGen2!: () => void;
+    const gen2Gate = new Promise<void>((r) => {
+      releaseGen2 = r;
+    });
+    let markGen3Paused!: () => void;
+    const gen3Paused = new Promise<void>((r) => {
+      markGen3Paused = r;
+    });
+    let releaseGen3!: () => void;
+    const gen3Gate = new Promise<void>((r) => {
+      releaseGen3 = r;
+    });
+    let markGen3Post412LocatePaused!: () => void;
+    const gen3Post412LocatePaused = new Promise<void>((r) => {
+      markGen3Post412LocatePaused = r;
+    });
+    let releaseGen3Post412Locate!: () => void;
+    const gen3Post412LocateGate = new Promise<void>((r) => {
+      releaseGen3Post412Locate = r;
+    });
+    let markGen4LocatePaused!: () => void;
+    const gen4LocatePaused = new Promise<void>((r) => {
+      markGen4LocatePaused = r;
+    });
+    let releaseGen4Locate!: () => void;
+    const gen4LocateGate = new Promise<void>((r) => {
+      releaseGen4Locate = r;
+    });
+
+    let putOrdinal = 0;
+    let locateOrdinal = 0;
+    storage.putOnce = async (key, stream, mimeType, expectedSha256, opts) => {
+      if (key === storageKey) {
+        putOrdinal += 1;
+        const n = putOrdinal;
+        if (n === 1) {
+          markGen2Paused();
+          await gen2Gate;
+          return origPutOnce(key, stream, mimeType, expectedSha256, opts);
+        }
+        if (n === 2) {
+          markGen3Paused();
+          await gen3Gate;
+          return origPutOnce(key, stream, mimeType, expectedSha256, opts);
+        }
+      }
+      return origPutOnce(key, stream, mimeType, expectedSha256, opts);
+    };
+
+    storage.locate = async (key, opts) => {
+      if (key === storageKey) {
+        locateOrdinal += 1;
+        const n = locateOrdinal;
+        if (n === 3) {
+          // Gen 3's post-412 locate: pause so gen 4 can acquire generation 4 with a live lease!
+          markGen3Post412LocatePaused();
+          await gen3Post412LocateGate;
+          throw new StorageUncertainWriteError('stale gen 3 post-412 locate failure');
+        }
+        if (n === 4) {
+          // Gen 4's pre-write locate: pause while gen 3's stale failure records its outcome!
+          markGen4LocatePaused();
+          await gen4LocateGate;
+          return origLocate(key, opts);
+        }
+      }
+      return origLocate(key, opts);
+    };
+
+    try {
+      const gen2Promise = request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${opId}/retry`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .attach('file', validPng, { filename: 'newer-gen.png', contentType: 'image/png' })
+        .then((res) => res);
+      await gen2Paused;
+
+      await pgClient.query(
+        `UPDATE "evidence_upload_operations"
+         SET "lease_expires_at" = CURRENT_TIMESTAMP - interval '5 seconds'
+         WHERE "id" = $1::uuid;`,
+        [opId],
+      );
+
+      const gen3Promise = request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${opId}/retry`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .attach('file', validPng, { filename: 'newer-gen.png', contentType: 'image/png' })
+        .then((res) => res);
+      await gen3Paused;
+
+      releaseGen2();
+      const gen2Res = await gen2Promise;
+      expect(gen2Res.status).toBe(409);
+
+      releaseGen3();
+      await gen3Post412LocatePaused;
+
+      // Expire gen 3's lease and start gen 4 (which acquires current_generation = 4 and a live lease).
+      await pgClient.query(
+        `UPDATE "evidence_upload_operations"
+         SET "lease_expires_at" = CURRENT_TIMESTAMP - interval '5 seconds'
+         WHERE "id" = $1::uuid;`,
+        [opId],
+      );
+      const gen4Promise = request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${opId}/retry`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .attach('file', validPng, { filename: 'newer-gen.png', contentType: 'image/png' })
+        .then((res) => res);
+      await gen4LocatePaused;
+
+      // Release stale gen 3's post-412 lookup failure -> MUST NOT clear gen 4's live lease or status!
+      releaseGen3Post412Locate();
+      const gen3Res = await gen3Promise;
+      expect(gen3Res.status).toBe(503);
+
+      const opWhileGen4Active = await pgClient.query<{
+        status: string;
+        current_generation: number;
+        lease_live: boolean;
+      }>(
+        `SELECT
+           "status"::text AS "status",
+           "current_generation",
+           ("lease_expires_at" IS NOT NULL AND "lease_expires_at" > CURRENT_TIMESTAMP) AS "lease_live"
+         FROM "evidence_upload_operations"
+         WHERE "id" = $1::uuid;`,
+        [opId],
+      );
+      expect(opWhileGen4Active.rows[0]).toEqual({
+        status: 'Pending',
+        current_generation: 4,
+        lease_live: true,
+      });
+
+      // Now release gen 4 -> recovers cleanly to Ready and deletes cleanly!
+      releaseGen4Locate();
+      const gen4Res = await gen4Promise;
+      expect(gen4Res.status).toBe(200);
+      expect(gen4Res.body.id).toBe(evidenceId);
+      expect(gen4Res.body.state).toBe('Ready');
+
+      const attemptsFinal = await pgClient.query<{
+        generation: number;
+        state: string;
+        failure_code: string | null;
+      }>(
+        `SELECT "generation", "state"::text AS "state", "failure_code"
+         FROM "evidence_upload_attempts"
+         WHERE "operation_id" = $1::uuid
+         ORDER BY "generation" ASC;`,
+        [opId],
+      );
+      expect(attemptsFinal.rows).toEqual([
+        { generation: 1, state: 'RejectedNoCommit', failure_code: 'PROVIDER_REJECTED' },
+        { generation: 2, state: 'Committed', failure_code: null },
+        { generation: 3, state: 'RejectedNoCommit', failure_code: 'PRECONDITION_412_LOOKUP_FAILED' },
+        { generation: 4, state: 'RejectedNoCommit', failure_code: 'RECONCILED_EXISTING_OBJECT' },
+      ]);
+
+      const delRes = await request(app.getHttpServer())
+        .post(`/api/v1/evidence/${evidenceId}/delete`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .send({
+          projectId,
+          expectedFindingCount: 0,
+          expectedObservationCount: 0,
+          expectedRetestCount: 0,
+        });
+      expect(delRes.status).toBe(200);
+      expect(delRes.body.state).toBe('Deleted');
+      expect(delRes.body.quotaReleased).toBe(true);
+    } finally {
+      releaseGen2();
+      releaseGen3();
+      releaseGen3Post412Locate();
+      releaseGen4Locate();
+      storage.putOnce = origPutOnce;
+      storage.locate = origLocate;
+    }
+  });
+
+  it('preserves safeguards for genuinely uncertain PUTs (timeout/restart/empty lookup/forced reconcile) and never bypasses or bulk-reclassifies historically stranded rows', async () => {
+    const { jar, csrfToken, projectId } = await setupAuthenticatedProject();
+    const storage = app.get<FakeEvidenceStorageAdapter>(EVIDENCE_STORAGE_PORT);
+    const validSha = crypto.createHash('sha256').update(validPng).digest('hex');
+
+    // Part A: Genuine Uncertain PUT (no object yet in storage) stays DeletionPending across restart,
+    // dry-run, empty HEAD, and --force-settle-orphaned until the late write is actually observed.
+    storage.injectFault({
+      onPutOnce: async () => {
+        throw new StorageUncertainWriteError('Simulated gateway timeout without confirmed write');
+      },
+    });
+    const uncRes = await request(app.getHttpServer())
+      .post('/api/v1/evidence')
+      .set('Origin', APP_ORIGIN)
+      .set('Cookie', cookieHeader(jar))
+      .set('X-CSRF-Token', csrfToken)
+      .field('projectId', projectId)
+      .field('title', 'Genuine Uncertain Timeout')
+      .attach('file', validPng, { filename: 'unc-timeout.png', contentType: 'image/png' });
+    expect(uncRes.status).toBe(503);
+    const uncOpId = uncRes.body.operationId as string;
+
+    const discardRes = await request(app.getHttpServer())
+      .post(`/api/v1/evidence/operations/${uncOpId}/discard`)
+      .set('Origin', APP_ORIGIN)
+      .set('Cookie', cookieHeader(jar))
+      .set('X-CSRF-Token', csrfToken)
+      .send({});
+    expect(discardRes.status).toBe(200);
+    expect(discardRes.body.state).toBe('DeletionPending');
+    expect(discardRes.body.quotaReleased).toBe(false);
+
+    const forcedReconcile = await runCli(
+      RECONCILE_SCRIPT,
+      ['--operation-id', uncOpId, '--force-settle-orphaned', '--json'],
+      '',
+      {
+        DATABASE_URL: databaseUrl,
+        EVIDENCE_STORAGE_PROVIDER: 'fake',
+        EVIDENCE_FAKE_STORAGE_DIR: fakeStorageDir,
+        EVIDENCE_TEMP_DIR: tempUploadDir,
+        APP_ORIGIN,
+      },
+    );
+    expect(forcedReconcile.code).toBe(0);
+    const forcedSummary = JSON.parse(forcedReconcile.stdout) as {
+      deferredUncertain: string[];
+      completedDeletions: string[];
+    };
+    expect(forcedSummary.deferredUncertain).toContain(uncOpId);
+    expect(forcedSummary.completedDeletions).toEqual([]);
+
+    // Once the late write lands in storage, reconciliation observes it, deletes the object, and settles Deleted.
+    await storage.writeRawObjectForTest(`evidence/${uncOpId}`, validPng, {
+      sha256: validSha,
+      byteSize: validPng.length,
+    });
+    const settledReconcile = await runCli(RECONCILE_SCRIPT, ['--operation-id', uncOpId, '--json'], '', {
+      DATABASE_URL: databaseUrl,
+      EVIDENCE_STORAGE_PROVIDER: 'fake',
+      EVIDENCE_FAKE_STORAGE_DIR: fakeStorageDir,
+      EVIDENCE_TEMP_DIR: tempUploadDir,
+      APP_ORIGIN,
+    });
+    expect(settledReconcile.code).toBe(0);
+    const settledSummary = JSON.parse(settledReconcile.stdout) as { completedDeletions: string[] };
+    expect(settledSummary.completedDeletions).toContain(uncOpId);
+    expect(await storage.locate(`evidence/${uncOpId}`)).toBeNull();
+
+    // Part B: Historical pre-fix stranded row (Committed + Uncertain/PRECONDITION_412_LOOKUP_FAILED)
+    // is NEVER bypassed or bulk-reclassified automatically.
+    const normalRes = await request(app.getHttpServer())
+      .post('/api/v1/evidence')
+      .set('Origin', APP_ORIGIN)
+      .set('Cookie', cookieHeader(jar))
+      .set('X-CSRF-Token', csrfToken)
+      .field('projectId', projectId)
+      .field('title', 'Historical Stranded Guard Check')
+      .attach('file', validPng, { filename: 'historical.png', contentType: 'image/png' });
+    expect(normalRes.status).toBe(201);
+    const histEvidenceId = normalRes.body.id as string;
+    const histOpRow = await pgClient.query<{ id: string }>(
+      `SELECT "id" FROM "evidence_upload_operations" WHERE "evidence_id" = $1::uuid;`,
+      [histEvidenceId],
+    );
+    const histOpId = histOpRow.rows[0]!.id;
+
+    await pgClient.query(
+      `INSERT INTO "evidence_upload_attempts" ("id", "operation_id", "generation", "state", "settle_after", "failure_code")
+       VALUES ($1::uuid, $2::uuid, 2, 'Uncertain'::"upload_attempt_state", CURRENT_TIMESTAMP - interval '1 hour', 'PRECONDITION_412_LOOKUP_FAILED');`,
+      [crypto.randomUUID(), histOpId],
+    );
+
+    const histDel = await request(app.getHttpServer())
+      .post(`/api/v1/evidence/${histEvidenceId}/delete`)
+      .set('Origin', APP_ORIGIN)
+      .set('Cookie', cookieHeader(jar))
+      .set('X-CSRF-Token', csrfToken)
+      .send({
+        projectId,
+        expectedFindingCount: 0,
+        expectedObservationCount: 0,
+        expectedRetestCount: 0,
+      });
+    expect(histDel.status).toBe(200);
+    expect(histDel.body.state).toBe('DeletionPending');
+    expect(histDel.body.quotaReleased).toBe(false);
+
+    const histReconcile = await runCli(
+      RECONCILE_SCRIPT,
+      ['--operation-id', histOpId, '--force-settle-orphaned', '--json'],
+      '',
+      {
+        DATABASE_URL: databaseUrl,
+        EVIDENCE_STORAGE_PROVIDER: 'fake',
+        EVIDENCE_FAKE_STORAGE_DIR: fakeStorageDir,
+        EVIDENCE_TEMP_DIR: tempUploadDir,
+        APP_ORIGIN,
+      },
+    );
+    expect(histReconcile.code).toBe(0);
+    const histSummary = JSON.parse(histReconcile.stdout) as {
+      deferredUncertain: string[];
+      completedDeletions: string[];
+    };
+    expect(histSummary.deferredUncertain).toContain(histOpId);
+    expect(histSummary.completedDeletions).toEqual([]);
+
+    const histAttempt2 = await pgClient.query<{ state: string; failure_code: string | null }>(
+      `SELECT "state"::text AS "state", "failure_code"
+       FROM "evidence_upload_attempts"
+       WHERE "operation_id" = $1::uuid AND "generation" = 2;`,
+      [histOpId],
+    );
+    expect(histAttempt2.rows[0]).toEqual({
+      state: 'Uncertain',
+      failure_code: 'PRECONDITION_412_LOOKUP_FAILED',
+    });
+    expect(await storage.locate(`evidence/${histOpId}`)).not.toBeNull();
+  });
+
+  it('bounds settleReconciledExistingAttempt to earlier generations and retains quota after PRECONDITION_412_ALREADY_COMMITTED finalization failure', async () => {
+    const { jar, csrfToken, ownerId, projectId } = await setupAuthenticatedProject();
+    const storage = app.get<FakeEvidenceStorageAdapter>(EVIDENCE_STORAGE_PORT);
+    const validSha = crypto.createHash('sha256').update(validPng).digest('hex');
+    const origPutOnce = storage.putOnce.bind(storage);
+    const origLocate = storage.locate.bind(storage);
+
+    // Part A (P107-412-01): Stale gen-2 settleReconciledExistingAttempt MUST NOT promote a newer
+    // InFlight gen-3 attempt to Committed.
+    storage.injectFault({
+      onPutOnce: async () => {
+        throw new StoragePreconditionFailedError();
+      },
+    });
+    const seedRes = await request(app.getHttpServer())
+      .post('/api/v1/evidence')
+      .set('Origin', APP_ORIGIN)
+      .set('Cookie', cookieHeader(jar))
+      .set('X-CSRF-Token', csrfToken)
+      .field('projectId', projectId)
+      .field('title', 'Generation Bound Reconcile Test')
+      .attach('file', validPng, { filename: 'gen-bound.png', contentType: 'image/png' });
+    expect(seedRes.status).toBe(503);
+    const opA = seedRes.body.operationId as string;
+    const evA = seedRes.body.evidenceId as string;
+    const keyA = `evidence/${opA}`;
+
+    await storage.writeRawObjectForTest(keyA, validPng, {
+      sha256: validSha,
+      byteSize: validPng.length,
+    });
+
+    let markGen2LocatePaused!: () => void;
+    const gen2LocatePaused = new Promise<void>((r) => {
+      markGen2LocatePaused = r;
+    });
+    let releaseGen2Locate!: () => void;
+    const gen2LocateGate = new Promise<void>((r) => {
+      releaseGen2Locate = r;
+    });
+    let markGen3LocatePaused!: () => void;
+    const gen3LocatePaused = new Promise<void>((r) => {
+      markGen3LocatePaused = r;
+    });
+    let releaseGen3Locate!: () => void;
+    const gen3LocateGate = new Promise<void>((r) => {
+      releaseGen3Locate = r;
+    });
+
+    let locateAOrdinal = 0;
+    storage.locate = async (key, opts) => {
+      if (key === keyA) {
+        locateAOrdinal += 1;
+        const n = locateAOrdinal;
+        if (n === 1) {
+          markGen2LocatePaused();
+          await gen2LocateGate;
+          return origLocate(key, opts);
+        }
+        if (n === 2) {
+          markGen3LocatePaused();
+          await gen3LocateGate;
+          return origLocate(key, opts);
+        }
+      }
+      return origLocate(key, opts);
+    };
+
+    try {
+      const gen2Promise = request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${opA}/retry`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .attach('file', validPng, { filename: 'gen-bound.png', contentType: 'image/png' })
+        .then((res) => res);
+      await gen2LocatePaused;
+
+      await pgClient.query(
+        `UPDATE "evidence_upload_operations"
+         SET "lease_expires_at" = CURRENT_TIMESTAMP - interval '5 seconds'
+         WHERE "id" = $1::uuid;`,
+        [opA],
+      );
+
+      const gen3Promise = request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${opA}/retry`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .attach('file', validPng, { filename: 'gen-bound.png', contentType: 'image/png' })
+        .then((res) => res);
+      await gen3LocatePaused;
+
+      // Release stale gen-2 while gen-3 is InFlight -> gen-2 must NOT promote gen-3 to Committed!
+      releaseGen2Locate();
+      const gen2Res = await gen2Promise;
+      expect(gen2Res.status).toBe(409);
+      expect(gen2Res.body.code).toBe('UPLOAD_FENCED');
+
+      const attemptsMidRace = await pgClient.query<{
+        generation: number;
+        state: string;
+        failure_code: string | null;
+      }>(
+        `SELECT "generation", "state"::text AS "state", "failure_code"
+         FROM "evidence_upload_attempts"
+         WHERE "operation_id" = $1::uuid
+         ORDER BY "generation" ASC;`,
+        [opA],
+      );
+      expect(attemptsMidRace.rows).toEqual([
+        { generation: 1, state: 'RejectedNoCommit', failure_code: 'PRECONDITION_412_MISSING_HEAD' },
+        { generation: 2, state: 'RejectedNoCommit', failure_code: 'RECONCILED_EXISTING_OBJECT' },
+        { generation: 3, state: 'InFlight', failure_code: null },
+      ]);
+
+      releaseGen3Locate();
+      const gen3Res = await gen3Promise;
+      expect(gen3Res.status).toBe(200);
+      expect(gen3Res.body.id).toBe(evA);
+      expect(gen3Res.body.state).toBe('Ready');
+
+      const delA = await request(app.getHttpServer())
+        .post(`/api/v1/evidence/${evA}/delete`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .send({
+          projectId,
+          expectedFindingCount: 0,
+          expectedObservationCount: 0,
+          expectedRetestCount: 0,
+        });
+      expect(delA.status).toBe(200);
+      expect(delA.body.state).toBe('Deleted');
+      expect(delA.body.quotaReleased).toBe(true);
+
+      // Part B (P107-412-02): Sole-attempt PRECONDITION_412_ALREADY_COMMITTED whose Ready
+      // finalization is fenced MUST retain reserved_bytes across subsequent pre-write retry
+      // failures and transient empty-HEAD reconcile until explicit discard removes the object.
+      let markB1LocatePaused!: () => void;
+      const b1LocatePaused = new Promise<void>((r) => {
+        markB1LocatePaused = r;
+      });
+      let releaseB1Locate!: () => void;
+      const b1LocateGate = new Promise<void>((r) => {
+        releaseB1Locate = r;
+      });
+      let markB2LocatePaused!: () => void;
+      const b2LocatePaused = new Promise<void>((r) => {
+        markB2LocatePaused = r;
+      });
+      let releaseB2Locate!: () => void;
+      const b2LocateGate = new Promise<void>((r) => {
+        releaseB2Locate = r;
+      });
+
+      let opBKey: string | null = null;
+      let opBLocateOrdinal = 0;
+      let forceEmptyHeadB = false;
+
+      storage.putOnce = async (key, stream, mimeType, expectedSha256, opts) => {
+        if (!opBKey && key !== keyA) {
+          opBKey = key;
+          await storage.writeRawObjectForTest(key, validPng, {
+            sha256: validSha,
+            byteSize: validPng.length,
+          });
+          throw new StoragePreconditionFailedError();
+        }
+        return origPutOnce(key, stream, mimeType, expectedSha256, opts);
+      };
+
+      storage.locate = async (key, opts) => {
+        if (opBKey && key === opBKey) {
+          if (forceEmptyHeadB) {
+            return null;
+          }
+          opBLocateOrdinal += 1;
+          const n = opBLocateOrdinal;
+          if (n === 1) {
+            // Gen 1's post-412 locate: pause so gen 2 can fence gen 1 before Ready finalization.
+            markB1LocatePaused();
+            await b1LocateGate;
+            return origLocate(key, opts);
+          }
+          if (n === 2) {
+            // Gen 2's pre-write locate: pause until gen 1 finishes, then fail pre-write locate.
+            markB2LocatePaused();
+            await b2LocateGate;
+            throw new StorageUncertainWriteError('transient pre-write locate outage');
+          }
+        }
+        return origLocate(key, opts);
+      };
+
+      const b1Promise = request(app.getHttpServer())
+        .post('/api/v1/evidence')
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .field('projectId', projectId)
+        .field('title', 'Already Committed Quota Retention')
+        .attach('file', validPng, { filename: 'already-committed.png', contentType: 'image/png' })
+        .then((res) => res);
+      await b1LocatePaused;
+
+      const opBId = opBKey!.slice('evidence/'.length);
+      await pgClient.query(
+        `UPDATE "evidence_upload_operations"
+         SET "lease_expires_at" = CURRENT_TIMESTAMP - interval '5 seconds'
+         WHERE "id" = $1::uuid;`,
+        [opBId],
+      );
+
+      const b2Promise = request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${opBId}/retry`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .attach('file', validPng, { filename: 'already-committed.png', contentType: 'image/png' })
+        .then((res) => res);
+      await b2LocatePaused;
+
+      // Gen 1 settles PRECONDITION_412_ALREADY_COMMITTED then hits UPLOAD_FENCED (409).
+      releaseB1Locate();
+      const b1Res = await b1Promise;
+      expect(b1Res.status).toBe(409);
+      expect(b1Res.body.code).toBe('UPLOAD_FENCED');
+
+      // Gen 2 fails pre-write locate -> markPreWriteRetryRejected MUST retain reserved_bytes!
+      releaseB2Locate();
+      const b2Res = await b2Promise;
+      expect(b2Res.status).toBe(503);
+      expect(b2Res.body.code).toBe('STORAGE_UNAVAILABLE');
+
+      const opBAfterPreWriteFail = await pgClient.query<{
+        status: string;
+        reserved_bytes: string;
+      }>(
+        `SELECT "status"::text AS "status", "reserved_bytes"::text AS "reserved_bytes"
+         FROM "evidence_upload_operations"
+         WHERE "id" = $1::uuid;`,
+        [opBId],
+      );
+      expect(opBAfterPreWriteFail.rows[0]).toEqual({
+        status: 'Failed',
+        reserved_bytes: String(validPng.length),
+      });
+
+      // Transient empty HEAD during reconcile MUST also retain reserved_bytes (deferredUncertain).
+      forceEmptyHeadB = true;
+      const actor = {
+        ownerId,
+        sessionId: 'already-committed-retention-check',
+        loginIdentifier: OWNER_LOGIN,
+        timezone: 'Europe/Bratislava',
+      };
+      const emptyReconcile = await app.get(EvidenceService).reconcileUnresolvedOperations(actor, {
+        operationId: opBId,
+      });
+      expect(emptyReconcile.deferredUncertain).toContain(opBId);
+      expect(emptyReconcile.releasedDormantFailed).toEqual([]);
+
+      const opBAfterEmptyReconcile = await pgClient.query<{ reserved_bytes: string }>(
+        `SELECT "reserved_bytes"::text AS "reserved_bytes"
+         FROM "evidence_upload_operations"
+         WHERE "id" = $1::uuid;`,
+        [opBId],
+      );
+      expect(Number(opBAfterEmptyReconcile.rows[0]!.reserved_bytes)).toBe(validPng.length);
+
+      // Explicit discard deletes the object, confirms absence, and releases quota once.
+      forceEmptyHeadB = false;
+      const bDiscard = await request(app.getHttpServer())
+        .post(`/api/v1/evidence/operations/${opBId}/discard`)
+        .set('Origin', APP_ORIGIN)
+        .set('Cookie', cookieHeader(jar))
+        .set('X-CSRF-Token', csrfToken)
+        .send({});
+      expect(bDiscard.status).toBe(200);
+      expect(bDiscard.body.state).toBe('Deleted');
+      expect(bDiscard.body.quotaReleased).toBe(true);
+      expect(await origLocate(opBKey!)).toBeNull();
+    } finally {
+      releaseGen2Locate();
+      releaseGen3Locate();
+      storage.putOnce = origPutOnce;
+      storage.locate = origLocate;
+    }
+  });
 });

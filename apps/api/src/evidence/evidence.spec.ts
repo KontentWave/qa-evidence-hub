@@ -284,7 +284,16 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
     >();
     const evidences = new Map<string, Record<string, unknown>>();
     const stagingLeases = new Map<string, { id: string; operationId: string }>();
-    const attempts = new Map<string, { id: string; operationId: string; state: string; settleFuture: boolean }>();
+    const attempts = new Map<
+      string,
+      {
+        id: string;
+        operationId: string;
+        state: string;
+        failureCode: string | null;
+        settleFuture: boolean;
+      }
+    >();
 
     const executeSql = async (strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown> => {
       const sql = strings.join(' ? ');
@@ -467,6 +476,7 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
           id: attemptId,
           operationId: opId,
           state: 'InFlight',
+          failureCode: null,
           settleFuture: false,
         });
         return 1;
@@ -475,7 +485,9 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
         const idOrOp = values[0] as string;
         const excludedId = sql.includes('AND "id" <>') ? (values[1] as string) : null;
         const a = attempts.get(idOrOp);
-        if (a && !excludedId) a.state = 'Committed';
+        if (a && !excludedId && (a.state === 'InFlight' || a.state === 'Uncertain')) {
+          a.state = 'Committed';
+        }
         const opAttempts = [...attempts.values()].filter((item) => item.operationId === idOrOp);
         const nonRejected = opAttempts.filter((item) => item.state !== 'RejectedNoCommit');
         const requiresSingle = sql.includes("<> 'RejectedNoCommit'");
@@ -491,11 +503,26 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
       if (sql.includes('UPDATE "evidence_upload_attempts"')) {
         const lastVal = values[values.length - 1] as string;
         const a = attempts.get(lastVal);
+        const onlyInFlight = sql.includes("= 'InFlight'");
         if (a) {
-          a.state = sql.includes('RejectedNoCommit') ? 'RejectedNoCommit' : String(values[0]);
+          if (!onlyInFlight || a.state === 'InFlight') {
+            if (sql.includes("'RejectedNoCommit'")) {
+              a.state = 'RejectedNoCommit';
+              if (values.length >= 2 && a.failureCode === null) {
+                a.failureCode = String(values[0]);
+              }
+            } else {
+              a.state = String(values[0]);
+              if (values.length >= 3 && a.failureCode === null) {
+                a.failureCode = String(values[1]);
+              }
+            }
+          }
         } else {
           for (const item of attempts.values()) {
-            if (item.operationId === lastVal) item.state = 'RejectedNoCommit';
+            if (item.operationId === lastVal && (!onlyInFlight || item.state === 'InFlight')) {
+              item.state = 'RejectedNoCommit';
+            }
           }
         }
         return 1;
@@ -525,13 +552,27 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
       if (sql.includes('FROM "evidence_upload_attempts"')) {
         const opId = values[0] as string;
         const includeCommitted = sql.includes("'Committed'");
-        const cnt = [...attempts.values()].filter(
-          (a) =>
-            a.operationId === opId &&
-            (includeCommitted
-              ? a.state !== 'RejectedNoCommit'
-              : a.state === 'InFlight' || a.state === 'Uncertain'),
-        ).length;
+        const includePreconditionRetention = sql.includes('PRECONDITION_412_LOOKUP_FAILED');
+        const retainedFailureCodes = new Set([
+          'PRECONDITION_412_ALREADY_COMMITTED',
+          'PRECONDITION_412_LOOKUP_FAILED',
+          'PRECONDITION_412_MISSING_HEAD',
+          'RECONCILED_EXISTING_OBJECT',
+          'INTEGRITY_MISMATCH',
+        ]);
+        const cnt = [...attempts.values()].filter((a) => {
+          if (a.operationId !== opId) return false;
+          if (
+            includePreconditionRetention &&
+            a.failureCode !== null &&
+            retainedFailureCodes.has(a.failureCode)
+          ) {
+            return true;
+          }
+          return includeCommitted
+            ? a.state !== 'RejectedNoCommit'
+            : a.state === 'InFlight' || a.state === 'Uncertain';
+        }).length;
         return [{ cnt }];
       }
       if (sql.includes("SET") && sql.includes("\"status\" = 'Completed'")) {
@@ -574,8 +615,13 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
         return 1;
       }
       if (sql.includes("AND \"status\" IN ('Pending', 'Failed', 'DeletionPending')")) {
+        const filterOpId = sql.includes('AND "id" =') ? (values[1] as string) : null;
         return [...ops.values()]
-          .filter((o) => ['Pending', 'Failed', 'DeletionPending'].includes(o.status))
+          .filter(
+            (o) =>
+              ['Pending', 'Failed', 'DeletionPending'].includes(o.status) &&
+              (filterOpId === null || o.id === filterOpId),
+          )
           .map((o) => ({
             id: o.id,
             evidence_id: o.evidenceId!,
@@ -755,7 +801,8 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
       details: { code: 'STORAGE_UNAVAILABLE', operationId: failedOpId },
     });
 
-    // 412 precondition conflict followed by lookup failure -> marks attempt Uncertain and returns sanitized 503
+    // 412 precondition conflict followed by lookup failure -> marks attempt RejectedNoCommit,
+    // retains quota reservation (including across empty-HEAD reconcile), and returns sanitized 503.
     storage.injectFault({
       onPutOnce: async () => {
         throw new StoragePreconditionFailedError();
@@ -773,11 +820,28 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
         bytes: validPng,
       },
     ]);
-    await expect(
-      service.uploadScreenshotFromRequest(ACTOR, preconditionFailReq),
-    ).rejects.toMatchObject({
-      details: { code: 'STORAGE_UNAVAILABLE' },
+    let preconditionLookupFailOpId = '';
+    try {
+      await service.uploadScreenshotFromRequest(ACTOR, preconditionFailReq);
+    } catch (e) {
+      const err = e as EvidenceOperationException;
+      expect(err.details.code).toBe('STORAGE_UNAVAILABLE');
+      preconditionLookupFailOpId = err.details.operationId!;
+    }
+    expect(preconditionLookupFailOpId).toBeTruthy();
+    const preconditionLookupAttempts = [...attempts.values()].filter(
+      (a) => a.operationId === preconditionLookupFailOpId,
+    );
+    expect(preconditionLookupAttempts).toHaveLength(1);
+    expect(preconditionLookupAttempts[0]!.state).toBe('RejectedNoCommit');
+    expect(preconditionLookupAttempts[0]!.failureCode).toBe('PRECONDITION_412_LOOKUP_FAILED');
+    expect(ops.get(preconditionLookupFailOpId)!.reservedBytes).toBe(BigInt(validPng.length));
+    const precondLookupReconcile = await service.reconcileUnresolvedOperations(ACTOR, {
+      operationId: preconditionLookupFailOpId,
     });
+    expect(precondLookupReconcile.deferredUncertain).toContain(preconditionLookupFailOpId);
+    expect(precondLookupReconcile.releasedDormantFailed).toEqual([]);
+    expect(ops.get(preconditionLookupFailOpId)!.reservedBytes).toBe(BigInt(validPng.length));
 
     // Reconcile dry-run and live when absent -> releases dormant failed
     const drySummary = await service.reconcileUnresolvedOperations(ACTOR, { dryRun: true });
@@ -1185,12 +1249,14 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
       id: crypto.randomUUID(),
       operationId: multiUncertainOpId,
       state: 'Uncertain',
+      failureCode: null,
       settleFuture: false,
     });
     attempts.set(crypto.randomUUID(), {
       id: crypto.randomUUID(),
       operationId: multiUncertainOpId,
       state: 'InFlight',
+      failureCode: null,
       settleFuture: false,
     });
     const multiDiscardRes = await service.discardUploadOperation(ACTOR, multiUncertainOpId);
@@ -1318,7 +1384,8 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
       ops.delete(raceReconcileOpId);
     }
 
-    // 412 with missing HEAD -> 503 STORAGE_UNAVAILABLE
+    // 412 with missing HEAD -> marks attempt RejectedNoCommit (PRECONDITION_412_MISSING_HEAD),
+    // retains quota across empty-HEAD reconcile, and returns sanitized 503 STORAGE_UNAVAILABLE.
     storage.injectFault({
       onPutOnce: async () => {
         throw new StoragePreconditionFailedError();
@@ -1330,9 +1397,29 @@ describe('MultipartUploadReader and EvidenceService unit coverage (P1-05)', () =
       { kind: 'file', fieldName: 'file', filename: '412m.png', mimeType: 'image/png', bytes: validPng },
     ]);
     delete chunkedNoLengthReq.headers['content-length'];
-    await expect(
-      service.uploadScreenshotFromRequest(ACTOR, chunkedNoLengthReq),
-    ).rejects.toBeInstanceOf(EvidenceOperationException);
+    let missingHeadOpId = '';
+    try {
+      await service.uploadScreenshotFromRequest(ACTOR, chunkedNoLengthReq);
+    } catch (e) {
+      expect(e).toBeInstanceOf(EvidenceOperationException);
+      const err = e as EvidenceOperationException;
+      expect(err.details.code).toBe('STORAGE_UNAVAILABLE');
+      missingHeadOpId = err.details.operationId!;
+    }
+    expect(missingHeadOpId).toBeTruthy();
+    const missingHeadAttempts = [...attempts.values()].filter(
+      (a) => a.operationId === missingHeadOpId,
+    );
+    expect(missingHeadAttempts).toHaveLength(1);
+    expect(missingHeadAttempts[0]!.state).toBe('RejectedNoCommit');
+    expect(missingHeadAttempts[0]!.failureCode).toBe('PRECONDITION_412_MISSING_HEAD');
+    expect(ops.get(missingHeadOpId)!.reservedBytes).toBe(BigInt(validPng.length));
+    const missingHeadReconcile = await service.reconcileUnresolvedOperations(ACTOR, {
+      operationId: missingHeadOpId,
+    });
+    expect(missingHeadReconcile.deferredUncertain).toContain(missingHeadOpId);
+    expect(missingHeadReconcile.releasedDormantFailed).toEqual([]);
+    expect(ops.get(missingHeadOpId)!.reservedBytes).toBe(BigInt(validPng.length));
 
     // Active upload slot occupied -> 409 UPLOAD_ALREADY_ACTIVE, and quota full -> 409 QUOTA_EXCEEDED
     const activeProbeId = crypto.randomUUID();
