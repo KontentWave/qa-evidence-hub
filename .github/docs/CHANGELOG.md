@@ -4,6 +4,21 @@ All notable changes to QA Evidence Hub are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Pre-1.0 versions (`0.x.y`) reflect active Phase 1 development on synthetic data only; real client data remains unauthorized until `F03`–`F04` and the section 8 production audit verdict pass in `P1-13`.
 
+## [0.7.3] - 2027-01-01
+
+### Fixed (`P1-07` `S1` Closeout & CI Maintenance)
+
+- **Container image pin upgrade & exception pruning:**
+  - Updated `postgres:19-bookworm` in `compose.yaml` and `compose.test.yaml` from `sha256:f8b826440669ad283328d2ac8326682539eddd91867904ad5abf4ec19269d241` (`2026-11-24`) to the official `2026-12-19` rebuild `sha256:4883da92f5782327992f60b6ce96c4f20040c73bad8486cf8c40f9ed4c0b578b`, fixing all `22` previously excepted Debian `12.15` OS advisories (`libpam*`, `libzstd1`/`zstd`, `zlib1g`, `bsdutils`/`util-linux*`, `libc*`/`locales`, `login`/`passwd`).
+  - Removed all `22` obsolete Debian OS `postgres` entries from `scripts/container-scan-exceptions.json` (`31` -> `9` entries) and extended the `3` `nginx:1.31-alpine-slim` BusyBox `CVE-2026-140044` entries (`busybox`, `busybox-binsh`, `ssl_client` `@ 1.37.0-r31`) to `2027-01-31` with explicit owner approval (`KontentWave`, `2027-01-01`) after verifying no newer upstream `nginx:1.31-alpine-slim` rebuild exists beyond `sha256:16e1ee26...`.
+- **Workspace dev-dependency advisory (`GHSA-2xrw-5p2q-h55j`):**
+  - Added scoped `pnpm-workspace.yaml` override `'js-yaml@>=4.0.0 <4.3.3': 4.3.3` upgrading dev-only `js-yaml@4.3.2` (under `@redocly/openapi-core@1.34.24` -> `openapi-typescript@7.13.0` in `@qa-evidence-hub/api-client`) while leaving runtime `@nestjs/swagger` `js-yaml@5.5.0` untouched.
+
+### Added / Verified
+
+- Added isolated expiry-schedule unit tests in `scripts/container-scan-exceptions.test.mjs` proving the reviewed baseline produces `0, 4, 6, 7, 10` expired entries on `2026-12-27`, `2026-12-28`, `2026-12-29`, `2026-12-30`, and `2027-01-03` UTC and blocks all four image roles (`api`, `web`, `nginx`, `postgres`), without introducing simulated dates into real scans.
+- Recorded owner manual verification (`VG-P107-01`: all `3` Windows checks `PASS` on `a3299b0` with Chrome `159.0.8154.113`, Windows Narrator, `100%`/`200%` zoom, and real `Ctrl+P` print preview) separately from explicit owner synthetic-scope acceptances of `P1-05` and `P1-07` (`KontentWave`, `2027-01-01`), reconciled PR `#71` (`a3299b0`) in `.github/docs/{project_sheet.md,runbook.md,audit/README.md}`, and recorded immutable audit run [20270101T122812Z-07223b8](./audit/20270101T122812Z-07223b8/README.md).
+
 ## [0.7.2] - 2026-12-26
 
 ### Fixed (`P1-07` `AC08` Follow-Up — Post-HTTP-412 Evidence Deletion Recovery)
