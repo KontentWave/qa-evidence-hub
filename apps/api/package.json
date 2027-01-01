@@ -22,7 +22,7 @@
     "openapi:check": "prisma generate && tsc -p tsconfig.build.json && node dist/openapi/export-openapi.js --check"
   },
   "dependencies": {
-    "@aws-sdk/client-s3": "3.1193.0",
+    "@aws-sdk/client-s3": "3.1198.0",
     "@nestjs/common": "12.7.2",
     "@nestjs/core": "12.7.2",
     "@nestjs/platform-express": "12.7.2",
